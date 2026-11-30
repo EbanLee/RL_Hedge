@@ -10,6 +10,7 @@ def compute_pnl(
     *,
     premium: float = 0.0,
     cost_rate: float = 0.0,
+    charge_closing_cost: bool = True,
 ) -> dict[str, torch.Tensor]:
     """
     Hedge 자산 수익과 거래비용을 고려하여 전체 PnL 계산.
@@ -20,6 +21,7 @@ def compute_pnl(
         payoff: 만기에 지급할 금액
         premium: 옵션 판매한 금액 (수익)
         cost_rate: 거래 수수료 비율
+        charge_closing_cost: 만기 보유분의 청산 비용 차감 여부
 
     Returns:
         다음 dict 반환:
@@ -47,8 +49,9 @@ def compute_pnl(
         (positions[:, :1], positions[:, 1:] - positions[:, :-1]), dim=1
     )
     traded_notional = (trade_prices * position_changes.abs()).sum(dim=1)    # 각 시점별 주식을 사고판 전체 비용 (시점별 주가 * 시점별 변동 주식량)
-    closing_notional = stock[:, -1] * positions[:, -1].abs()    # 마지막 시점에 헤지 주식 전체 금액 (주가 * 주식수)
-    transaction_cost = cost_rate * (traded_notional + closing_notional)     # cost_rate * 모든 시점에 대해 거래한 총 비용 (총 거래 수수료)
+    if charge_closing_cost:
+        traded_notional = traded_notional + stock[:, -1] * positions[:, -1].abs()
+    transaction_cost = cost_rate * traded_notional
 
     return {
         "hedge_gain": hedge_gain,
