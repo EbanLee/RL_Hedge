@@ -6,6 +6,7 @@ from pathlib import Path
 from datetime import datetime
 from uuid import uuid4
 from copy import deepcopy
+from tqdm import trange
 
 from utils.file_utils import load_yaml, save_yaml
 
@@ -52,6 +53,8 @@ def simulate_heston(
     params,
     generator,
     device,
+    *,
+    show_progress=False,
 ):
     S0 = market_config["S0"]
 
@@ -101,7 +104,11 @@ def simulate_heston(
     rho_scale = torch.sqrt(1 - rho.square())
 
     # Simulation
-    for t in range(n_steps):
+    steps = range(n_steps)
+    if show_progress:
+        steps = trange(n_steps, desc="Heston simulation", unit="step", dynamic_ncols=True)
+
+    for t in steps:
 
         for _ in range(substeps):
 
@@ -146,6 +153,10 @@ def simulate_heston(
         V[:, t + 1] = v_raw.clamp(min=0)
         I[:, t + 1] = integrated_var
 
+        # CUDA is asynchronous. Count the step after the GPU finishes it.
+        if show_progress and S.is_cuda:
+            torch.cuda.synchronize(S.device)
+
     return S, V, I
 
 def calculate_variance_swap(V, I, params, tau):
@@ -153,6 +164,7 @@ def calculate_variance_swap(V, I, params, tau):
     kappa = params["kappa"].unsqueeze(1)
     theta = params["theta"].unsqueeze(1)
 
+    # 미래 분산 예측하여 만기 손익 계산
     expected_remaining_variance = (
         theta * tau
         + (V - theta)
@@ -168,7 +180,7 @@ def calculate_call_payoff(S, K):
 
 
 @torch.no_grad()
-def generate_market(config):
+def generate_market(config, *, show_progress=False):
     """
     Heston 모형으로 시장 경로와 콜옵션 만기 지급액을 생성합니다.
 
@@ -180,6 +192,7 @@ def generate_market(config):
             - market: 초기 주가, 콜옵션 행사가, 만기 일수, 연간 일수, 관측 스텝 수, 관측 스텝당 내부 계산 횟수
             - heston: Heston 모수의 생성 모드와 고정값입니다. 'random' 모드에서는 모수별 추출 범위도 지정
             - dataset: 생성할 경로 수와 난수 시드입니다. 시드가 'None'이면 새 시드 생성
+        show_progress (bool): 생성 단계와 시뮬레이션 진행률 표시 여부
 
     Returns:
         tuple[dict, dict]: (market, metadata) 튜플
@@ -207,6 +220,12 @@ def generate_market(config):
     generator.manual_seed(seed)
 
     # 1. Generate Heston parameters
+    if show_progress:
+        print(
+            f"[1/5] Sampling Heston parameters ({n_paths:,} paths, device={device})",
+            flush=True,
+        )
+
     params = sample_heston_params(
         heston_config=heston_config,
         n_paths=n_paths,
@@ -215,14 +234,24 @@ def generate_market(config):
     )
 
     # 2. Simulate market paths
+    if show_progress:
+        print(
+            f"[2/5] Simulating market paths ({market_config['substeps']} substeps per step)",
+            flush=True,
+        )
+
     S, V, I = simulate_heston(
         market_config=market_config,
         params=params,
         generator=generator,
         device=device,
+        show_progress=show_progress,
     )
 
     # 3. Time to maturity
+    if show_progress:
+        print("[3/5] Calculating variance swap prices and option payoffs", flush=True)
+
     T = (
         market_config["maturity_days"]
         / market_config["days_per_year"]
@@ -396,7 +425,6 @@ def save_dataset(train, test, metadata, data_dir):
     # Save readable generation metadata
     metadata_dir = data_dir / "metadata"
     metadata_dir.mkdir(parents=True, exist_ok=True)
-
     metadata_path = metadata_dir / f"{run_id}.yaml"
 
     save_yaml(metadata, metadata_path)
@@ -412,7 +440,7 @@ if __name__ == "__main__":
     config = load_yaml(config_path)
 
     # Generate entire market
-    market, metadata = generate_market(config)
+    market, metadata = generate_market(config, show_progress=True)
 
     # Split seed
     split_seed = secrets.randbits(63)
@@ -420,6 +448,7 @@ if __name__ == "__main__":
     metadata["split_seed"] = split_seed
 
     # Train / Test split
+    print("[4/5] Splitting train and test datasets", flush=True)
     train, test = split_market(
         market=market,
         train_ratio=config["dataset"]["train_ratio"],
@@ -427,11 +456,12 @@ if __name__ == "__main__":
     )
 
     # Save dataset
+    print("[5/5] Saving datasets and metadata", flush=True)
     run_id = save_dataset(
         train=train,
         test=test,
         metadata=metadata,
-        data_dir=os.path.join(BASE_DIR, config["dataset"]["data_dir"], config["mode"]),
+        data_dir=os.path.join(BASE_DIR, config["dataset"]["data_dir"], config["heston"]["mode"]),
     )
 
     print(f"\nCompleted: {run_id}")

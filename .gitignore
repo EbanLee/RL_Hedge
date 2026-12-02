@@ -1,3 +1,6 @@
 .venv/
 __pycache__/
 *.pyc
+/outputs/rl_hedge/
+data/**
+!data/.gitkeep
