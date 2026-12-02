@@ -1,10 +1,10 @@
 import os
-# import math
-from time import time
+import math
+import json
 
 import torch
 from torch import nn
-from torch.utils.data import TensorDataset, DataLoader
+from torch.utils.data import TensorDataset, DataLoader, random_split
 from tqdm import tqdm
 
 from utils.file_utils import load_yaml
@@ -24,24 +24,26 @@ class HedgeEnv:
         self.features = features
         self.prices = prices
         self.payoff = payoff
-        self.cost_per_unit = prices.abs() * prices.new_tensor((self.stock_cost_rate, self.swap_cost_rate))
+        self.cost_per_unit = prices.abs() * prices.new_tensor(
+            (self.stock_cost_rate, self.swap_cost_rate)
+        )
 
         self.t = 0
         self.holdings = torch.zeros_like(prices[:, 0])
         return features[:, 0], self.holdings
 
     def step(self, action):
-        self.t+=1
+        self.t += 1
         if self.t >= self.prices.shape[1]:
             raise RuntimeError("Episode has finished. Call reset().")
 
-        price_change = self.prices[:, self.t] - self.prices[:, self.t-1]
+        price_change = self.prices[:, self.t] - self.prices[:, self.t - 1]
         hedge_gain = (action * price_change).sum(dim=-1)
         holding_change = action - self.holdings
-        cost = (holding_change.abs() * self.cost_per_unit[:, self.t-1]).sum(dim=-1)
+        cost = (holding_change.abs() * self.cost_per_unit[:, self.t - 1]).sum(dim=-1)
 
         self.holdings = action
-        done = self.t == self.prices.shape[1]-1
+        done = self.t == self.prices.shape[1] - 1
 
         if done:
             # 주식은 만기에 청산하고 스왑은 마지막 가격 변화로 정산합니다.
@@ -51,9 +53,9 @@ class HedgeEnv:
         else:
             reward = hedge_gain - cost
             next_observation = (self.features[:, self.t], self.holdings)
-        
+
         return next_observation, reward, done, cost
-        
+
 
 class Agent(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int = 32):
@@ -82,13 +84,12 @@ class Agent(nn.Module):
         inputs = torch.cat((market_features, holdings), dim=-1)  # [B, 6]
         output = self.net(inputs)
 
-        return output   # [B, 2]
-
+        return output  # [B, 2]
 
 
 def build_dataset(market: dict) -> TensorDataset:
     """
-    market data를 받아서 한 경로에 대한 
+    market data를 받아서 한 경로에 대한
     (행사가 대비 현재가격 비율, 표준편차, swap가격, 잔여기간)과
     가격, 만기 지급액 반환
 
@@ -114,10 +115,14 @@ def build_dataset(market: dict) -> TensorDataset:
     prices = torch.stack((stock, swap), dim=-1)
     return TensorDataset(features, prices, market["payoff"].float())
 
+
 def rollout(env, policy, batch):
+    """
+    policy가 뽑은 action(Hedge 수량)에 따라 batch화 된 Episode진행하여 손익과 거랴비용 반환
+    """
     obs = env.reset(*batch)
     rewards, costs = [], []
-    
+
     while True:
         action = policy(*obs)
         obs, reward, done, trade_cost = env.step(action)
@@ -130,6 +135,83 @@ def rollout(env, policy, batch):
     return torch.stack(rewards).sum(dim=0), torch.stack(costs).sum(dim=0)
 
 
+def train(
+    env,
+    policy: nn.Module,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    device,
+    es_level: float,
+):
+    policy.train()
+    tail_fraction = round(1.0 - es_level, 12)
+
+    step = 0
+    for batch in loader:
+        batch = [tensor.to(device) for tensor in batch]
+
+        optimizer.zero_grad()
+
+        initial_stock_prices = batch[1][:, 0, 0]
+        rewards, costs = rollout(env, policy, batch)
+        path_losses = -rewards / initial_stock_prices
+
+        tail_count = math.ceil(path_losses.numel() * tail_fraction)
+        loss = path_losses.topk(tail_count).values.mean()
+
+        loss.backward()
+        optimizer.step()
+
+        if step%100==0:
+            tqdm.write(
+                f"step {step}:\n train ES{es_level * 100:g}:\t "
+                f"Loss = {loss.item():.4%} | Cost = {costs.mean().item():.4f}"
+            )
+        step += 1
+
+
+def evaluate(
+    env,
+    policy: nn.Module,
+    loader: DataLoader,
+    device,
+    premium: float,
+    es_level: float,
+) -> dict[str, float]:
+    """
+    전체 평가 경로에서 프리미엄을 포함한 만기 순손익의 평균과 표준편차, 손실 ES, 경로당 평균 거래비용을 반환합니다.
+    """
+    
+    was_training = policy.training
+    policy.eval()
+
+    pnl_batches, cost_batches = [], []
+
+    for batch in loader:
+        batch = [tensor.to(device) for tensor in batch]
+        rewards, costs = rollout(env, policy, batch)
+
+        # rewards에는 거래비용과 옵션 지급액이 이미 반영되어 있음
+        pnl_batches.append((rewards + premium).cpu())
+        cost_batches.append(costs.cpu())
+
+    policy.train(was_training)
+
+    net_pnl = torch.cat(pnl_batches)
+    total_costs = torch.cat(cost_batches)
+
+    tail_fraction = round(1.0 - es_level, 12)
+    tail_count = math.ceil(net_pnl.numel() * tail_fraction)
+    worst_losses = (-net_pnl).topk(tail_count).values
+
+    return {
+        "Mean P&L": net_pnl.mean().item(),
+        "P&L std": net_pnl.std(unbiased=False).item(),
+        f"Loss ES{es_level * 100:g}": worst_losses.mean().item(),
+        "Mean cost": total_costs.mean().item(),
+    }
+
+
 if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(device)
@@ -139,15 +221,13 @@ if __name__ == "__main__":
 
     config = load_yaml(config_path)
     data_id = config["data_id"]
-    start_t = time()
     train_data: dict = load_market(
         os.path.join(config["data_dir"], f"train/market_{data_id}.pt")
     )
     test_data: dict = load_market(
         os.path.join(config["data_dir"], f"test/market_{data_id}.pt"), split="test"
     )
-    end_t = time()
-    print(f"Data Load durations: {end_t-start_t}\n")
+    
     """"""
     for key, val in train_data.items():
         print(key)
@@ -160,57 +240,61 @@ if __name__ == "__main__":
     print()
     """"""
 
-    
     market_config = config.get("market", config)
     stock_cost_rate = market_config.get("stock_cost_rate")
     swap_cost_rate = market_config.get("swap_cost_rate")
     if swap_cost_rate is None:
         swap_cost_rate = stock_cost_rate
 
-    train_dataset = build_dataset(train_data)
+
+    full_train_dataset = build_dataset(train_data)
+    val_size = max(1, min(10_000, len(full_train_dataset) // 10))
+
+    train_dataset, valid_dataset = random_split(
+        full_train_dataset,
+        [len(full_train_dataset) - val_size, val_size],
+        generator=torch.Generator().manual_seed(42),
+    )
     test_dataset = build_dataset(test_data)
-    
+
+
     epoch = config["epoch"]
     batch_size = config["batch_size"]
     input_dim = config["input_dim"]
     lr = config["lr"]
-    # ES_level = config["ES_level"]
-    # tail_fraction = round(1.0 - ES_level, 12)
+    ES_level = config["ES_level"]
+    tail_fraction = round(1.0 - ES_level, 12)
+    premium = train_data["payoff"].mean().item()
+    es_key = f"Loss ES{ES_level * 100:g}"
 
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    
-    env = HedgeEnv(
-        stock_cost_rate=stock_cost_rate,
-        swap_cost_rate=swap_cost_rate
-        )
+    valid_loader = DataLoader(valid_dataset, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+
+    env = HedgeEnv(stock_cost_rate=stock_cost_rate, swap_cost_rate=swap_cost_rate)
     policy = Agent(input_dim=input_dim)
     policy.to(device)
-    policy.train()
-    
+
     optimizer = torch.optim.AdamW(policy.parameters(), lr=lr)
     
-    total_loss = 0
-    total_step = 0
-    for _ in tqdm(range(epoch), desc=f" Progress: "):
-        for batch in train_loader:
-            total_step+=1
-            batch = [b.to(device) for b in batch]
-            initial_stock_price = batch[1][:, 0, 0]
-            rewards, costs = rollout(env, policy, batch)    # (B, 2)
-            # print(type(rewards), type(costs))
-            # print(rewards.shape, costs.shape)
+    # train 루프
+    for epo in tqdm(range(1, epoch+1), desc="Progress"):
+        train(env, policy, train_loader, optimizer, device, ES_level)
 
-            optimizer.zero_grad()
-            loss = -rewards/initial_stock_price     # 주가 Scale에 따른 정규화
-            loss = loss.mean()
-            loss.backward()
-            optimizer.step()
+        # eval
+        with torch.no_grad():
+            # 기존 비교군의 기본값과 동일하게 학습 데이터의 평균 지급액을 사용
+            val_scores = evaluate(env, policy, valid_loader, device, premium, ES_level)
 
-            if total_step%100==0:
-                print(f" step: {total_step}")
-                print(f" Loss: {loss.mean()}\n")
-        
+        tqdm.write(
+            f"Valid Result (include premium) | "
+            f"Epoch {epo}/{epoch}\n"
+            f"{json.dumps(val_scores, indent=2)}"
+        )
+    with torch.no_grad():
+        scores = evaluate(env, policy, test_loader, device, premium, ES_level)
 
-
-
-    
+    print(f"\nTest results (include premium) | {len(test_dataset):,} paths")
+    print(f"Premium per option: {premium:.6f}")
+    for name, value in scores.items():
+        print(f"{name:<12} {value:>10.6f}")

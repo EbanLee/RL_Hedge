@@ -2,7 +2,7 @@ data_dir: data/heston/fixed
 data_id: "20261201_201822_fd43b7a7"
 
 input_dim: 6
-batch_size: 1024
+batch_size: 2048
 epoch: 15
 lr: 0.001
 ES_level: 0.95
