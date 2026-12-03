@@ -1,6 +1,6 @@
 import os
 import math
-import json
+from uuid import uuid4
 
 import torch
 from torch import nn
@@ -118,7 +118,7 @@ def build_dataset(market: dict) -> TensorDataset:
 
 def rollout(env, policy, batch):
     """
-    policy가 뽑은 action(Hedge 수량)에 따라 batch화 된 Episode진행하여 손익과 거랴비용 반환
+    policy가 뽑은 action(Hedge 수량)에 따라 batch화 된 Episode진행하여 손익과 거래비용 반환
     """
     obs = env.reset(*batch)
     rewards, costs = [], []
@@ -165,7 +165,7 @@ def train(
         if step%100==0:
             tqdm.write(
                 f"step {step}:\n train ES{es_level * 100:g}:\t "
-                f"Loss = {loss.item():.4%} | Cost = {costs.mean().item():.4f}"
+                f"Loss (ratio per S0) = {loss.item():.4%} | Cost = {costs.mean().item():.4f}"
             )
         step += 1
 
@@ -211,6 +211,11 @@ def evaluate(
         "Mean cost": total_costs.mean().item(),
     }
 
+def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
+    return "\n".join(
+        f"{name:<12} {value:>10.6f} ({value / initial_stock_price:.4%})"
+        for name, value in scores.items()
+    )
 
 if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -257,17 +262,26 @@ if __name__ == "__main__":
     )
     test_dataset = build_dataset(test_data)
 
-
     epoch = config["epoch"]
     batch_size = config["batch_size"]
     input_dim = config["input_dim"]
+    hidden_dim = config["hidden_dim"]
     lr = config["lr"]
     ES_level = config["ES_level"]
     tail_fraction = round(1.0 - ES_level, 12)
     premium = train_data["payoff"].mean().item()
+    initial_stock_price = train_data["stock"][0, 0].item()
     es_key = f"Loss ES{ES_level * 100:g}"
+    seed = config.get("seed", 1997)
+    torch.manual_seed(seed)
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(seed),
+    )
+
     valid_loader = DataLoader(valid_dataset, batch_size=batch_size, shuffle=False)
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
 
@@ -276,6 +290,19 @@ if __name__ == "__main__":
     policy.to(device)
 
     optimizer = torch.optim.AdamW(policy.parameters(), lr=lr)
+
+    run_dir = os.path.join(ROOT_DIR, "outputs", "rl_hedge", f"{data_id}_{uuid4().hex[:8]}")
+    os.makedirs(run_dir, exist_ok=True)
+
+    best_path = os.path.join(run_dir, "best.pt")    # 가장 좋은 모델 저장
+    temp_path = os.path.join(run_dir, "best.tmp")   # 가장 좋은 모델 임시 파일 저장
+
+    best_valid_es = float("inf")
+    stale_epochs = 0
+    patience = config.get("early_stop_patience")
+
+    if epoch < 1 or (patience is not None and patience < 1):
+        raise ValueError("epoch and early_stop_patience must be positive")
     
     # train 루프
     for epo in tqdm(range(1, epoch+1), desc="Progress"):
@@ -287,14 +314,49 @@ if __name__ == "__main__":
             val_scores = evaluate(env, policy, valid_loader, device, premium, ES_level)
 
         tqdm.write(
-            f"Valid Result (include premium) | "
-            f"Epoch {epo}/{epoch}\n"
-            f"{json.dumps(val_scores, indent=2)}"
+            f"\nValid Result (include premium) | Epoch {epo}/{epoch}\n"
+            f"{format_scores(val_scores, initial_stock_price)}\n"
         )
+
+        valid_es = val_scores[es_key]
+        if valid_es < best_valid_es:
+            torch.save(
+                {
+                    "policy_state_dict": policy.state_dict(),
+                    "input_dim": input_dim,
+                    "hidden_dim": policy.linear1.out_features,
+                    "epoch": epo,
+                    "valid_es": valid_es,
+                    "valid_scores": val_scores,
+                    "data_id": data_id,
+                    "es_level": ES_level,
+                    "stock_cost_rate": stock_cost_rate,
+                    "swap_cost_rate": swap_cost_rate,
+                    "premium": premium,
+                    "train_config": {**config, "seed": seed},
+                },
+                temp_path,
+            )
+            os.replace(temp_path, best_path)    # 임시 저장 파일을 실제 저장으로 변경
+            best_valid_es = valid_es
+            stale_epochs = 0
+            tqdm.write(f"Saved best epoch {epo} | {es_key}={valid_es:.6f}")
+        else:
+            stale_epochs += 1
+
+        if patience is not None and stale_epochs >= patience:
+            tqdm.write(f"Early stop at epoch {epo}")
+            break
+
+    # 가장 좋은 모델 Load
+    checkpoint = torch.load(best_path, map_location=device, weights_only=True)
+    policy.load_state_dict(checkpoint["policy_state_dict"])
+    print(f"Best checkpoint: {best_path} | epoch {checkpoint['epoch']}")
+
     with torch.no_grad():
         scores = evaluate(env, policy, test_loader, device, premium, ES_level)
 
     print(f"\nTest results (include premium) | {len(test_dataset):,} paths")
     print(f"Premium per option: {premium:.6f}")
-    for name, value in scores.items():
-        print(f"{name:<12} {value:>10.6f}")
+
+    print(format_scores(scores, initial_stock_price))
