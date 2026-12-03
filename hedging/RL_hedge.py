@@ -118,7 +118,7 @@ def build_dataset(market: dict) -> TensorDataset:
 
 def rollout(env, policy, batch):
     """
-    policy가 뽑은 action(Hedge 수량)에 따라 batch화 된 Episode진행하여 손익과 거래비용 반환
+    policy가 뽑은 action(Hedge 수량)에 따라 batch화 된 Episode진행하여 경로별 손익과 거래비용 반환
     """
     obs = env.reset(*batch)
     rewards, costs = [], []
@@ -186,14 +186,14 @@ def evaluate(
     policy.eval()
 
     pnl_batches, cost_batches = [], []
+    with torch.no_grad():
+        for batch in loader:
+            batch = [tensor.to(device) for tensor in batch]
+            rewards, costs = rollout(env, policy, batch)
 
-    for batch in loader:
-        batch = [tensor.to(device) for tensor in batch]
-        rewards, costs = rollout(env, policy, batch)
-
-        # rewards에는 거래비용과 옵션 지급액이 이미 반영되어 있음
-        pnl_batches.append((rewards + premium).cpu())
-        cost_batches.append(costs.cpu())
+            # rewards에는 거래비용과 옵션 지급액이 이미 반영되어 있음
+            pnl_batches.append((rewards + premium).cpu())
+            cost_batches.append(costs.cpu())
 
     policy.train(was_training)
 
@@ -291,7 +291,7 @@ if __name__ == "__main__":
 
     optimizer = torch.optim.AdamW(policy.parameters(), lr=lr)
 
-    run_dir = os.path.join(ROOT_DIR, "outputs", "rl_hedge", f"{data_id}_{uuid4().hex[:8]}")
+    run_dir = os.path.join(ROOT_DIR, "models", "rl_hedge", f"{data_id}_{uuid4().hex[:8]}")
     os.makedirs(run_dir, exist_ok=True)
 
     best_path = os.path.join(run_dir, "best.pt")    # 가장 좋은 모델 저장
@@ -309,9 +309,8 @@ if __name__ == "__main__":
         train(env, policy, train_loader, optimizer, device, ES_level)
 
         # eval
-        with torch.no_grad():
-            # 기존 비교군의 기본값과 동일하게 학습 데이터의 평균 지급액을 사용
-            val_scores = evaluate(env, policy, valid_loader, device, premium, ES_level)
+        # 기존 비교군의 기본값과 동일하게 학습 데이터의 평균 지급액을 사용
+        val_scores = evaluate(env, policy, valid_loader, device, premium, ES_level)
 
         tqdm.write(
             f"\nValid Result (include premium) | Epoch {epo}/{epoch}\n"
@@ -353,8 +352,7 @@ if __name__ == "__main__":
     policy.load_state_dict(checkpoint["policy_state_dict"])
     print(f"Best checkpoint: {best_path} | epoch {checkpoint['epoch']}")
 
-    with torch.no_grad():
-        scores = evaluate(env, policy, test_loader, device, premium, ES_level)
+    scores = evaluate(env, policy, test_loader, device, premium, ES_level)
 
     print(f"\nTest results (include premium) | {len(test_dataset):,} paths")
     print(f"Premium per option: {premium:.6f}")
