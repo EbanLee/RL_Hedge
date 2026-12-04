@@ -1,4 +1,4 @@
-"""Compare hedge holdings across test paths for a saved RL policy."""
+"""RL과 다른 Hedge들의 헤지 수량 비교 시각화"""
 
 from argparse import ArgumentParser
 from pathlib import Path

@@ -3,7 +3,7 @@ data_dir: data/heston/fixed
 split: test
 max_paths: 10000  # 사용할 경로 수, Null이면 전체
 sample_seed: 1997
-workers: 4
+workers: 2
 
 cost_rates: [0.0005, 0.001]    # 주식 거래 수수료율 (충격, 호가 스프레드 반영해 높게 잡음)
 swap_cost_rates: null   # 분산스왑 거래비용률, Null이면 주식과 같은 값 사용
