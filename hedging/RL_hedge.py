@@ -102,7 +102,7 @@ class Agent(nn.Module):
         return output  # [B, 2]
 
 
-def build_dataset(market: dict, swap_notation_price:float=1.0) -> TensorDataset:
+def build_dataset(market: dict) -> TensorDataset:
     """
     market data를 받아서 한 경로에 대한
     (행사가 대비 현재가격 비율, 표준편차, swap가격, 잔여기간)과
@@ -116,7 +116,7 @@ def build_dataset(market: dict, swap_notation_price:float=1.0) -> TensorDataset:
     """
 
     stock = market["stock"].float()
-    swap = market["variance_swap"].float() * swap_notation_price
+    swap = market["variance_swap"].float() * 200
     strike = market["metadata"]["config"]["market"]["K"]
 
     spot = stock[:, :-1]
@@ -180,7 +180,7 @@ def train(
         optimizer.step()
 
         update = update_offset + batch_index
-        if update % 200 == 0:
+        if update % 300 == 0:
             batch_es = loss.item()
             tqdm.write(
                 f"step {update:,}:\n Train |\n"
@@ -296,15 +296,15 @@ def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
         for name, value in scores.items()
     )
 
-def _build_loaders(train_data, test_data, config, swap_notation_price, seed):
-    full_train_dataset = build_dataset(train_data, swap_notation_price=swap_notation_price)
+def _build_loaders(train_data, test_data, config, seed):
+    full_train_dataset = build_dataset(train_data)
     val_size = max(1, min(10_000, len(full_train_dataset) // 10))
     train_dataset, valid_dataset = random_split(
         full_train_dataset,
         [len(full_train_dataset) - val_size, val_size],
         generator=torch.Generator().manual_seed(42),
     )
-    test_dataset = build_dataset(test_data, swap_notation_price=swap_notation_price)
+    test_dataset = build_dataset(test_data)
 
     torch.manual_seed(seed)
     train_loader = DataLoader(
@@ -392,6 +392,7 @@ def _fit_model(
         save_step_holdings,
         save_training_report,
         step_holding_metrics,
+        validation_diagnostics,
     )
 
     epoch = config["epoch"]
@@ -408,6 +409,7 @@ def _fit_model(
     history = []
     step_history = []
     validation_updates = []
+    diagnostic_history = []
     updates_per_epoch = len(train_loader)
 
     def save_current_report():
@@ -415,7 +417,14 @@ def _fit_model(
             run_dir, history, es_level, best_epoch,
             initial_stock_price=initial_stock_price,
             update_history=validation_updates,
+            diagnostic_history=diagnostic_history,
         )
+
+    def record_diagnostics(update, holding_batches, hedge_effect):
+        diagnostic_history.append({
+            "update": update,
+            **validation_diagnostics(torch.cat(holding_batches), hedge_effect),
+        })
 
     def record_validation_update(update, batch_es):
         row = {
@@ -428,8 +437,11 @@ def _fit_model(
         if update % updates_per_epoch == 0:
             return  # 에폭 끝의 검증 결과를 아래에서 채움
 
-        scores = evaluate(env, policy, valid_loader, device, premium, es_level)
+        scores, holdings, hedge_effect = _evaluate_with_holdings(
+            env, policy, valid_loader, device, premium, es_level,
+        )
         row["validation_es"] = scores[es_key]
+        record_diagnostics(update, holdings, hedge_effect)
         save_best_if_improved(
             scores,
             epoch_number=(update - 1) // updates_per_epoch + 1,
@@ -443,6 +455,14 @@ def _fit_model(
 
     if epoch < 1 or (patience is not None and patience < 1):
         raise ValueError("epoch and early_stop_patience must be positive")
+
+    # Preserve the training RNG when the initial validation loader is iterated.
+    with torch.random.fork_rng(devices=[]):
+        _, initial_holdings, initial_hedge_effect = _evaluate_with_holdings(
+            env, policy, valid_loader, device, premium, es_level,
+        )
+    record_diagnostics(0, initial_holdings, initial_hedge_effect)
+    save_current_report()
 
     # train 루프
     for epo in tqdm(range(1, epoch + 1), desc="Progress"):
@@ -482,6 +502,7 @@ def _fit_model(
 
         if validation_updates and validation_updates[-1]["update"] == last_update:
             validation_updates[-1]["validation_es"] = val_scores[es_key]
+            diagnostic_history.append(history[-1])
 
         save_current_report()
         save_step_holdings(run_dir, step_history)
@@ -548,14 +569,13 @@ def main() -> None:
     market_config = config.get("market", config)
     stock_cost_rate = market_config.get("stock_cost_rate")
     swap_cost_rate = market_config.get("swap_cost_rate")
-    swap_notation_price = market_config.get("swap_notation_price")
     if swap_cost_rate is None:
         swap_cost_rate = stock_cost_rate
 
     premium = train_data["payoff"].mean().item()
     initial_stock_price = train_data["stock"][0, 0].item()
     seed = config.get("seed", 1997)
-    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, swap_notation_price, seed)
+    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, seed)
 
     env = HedgeEnv(stock_cost_rate=stock_cost_rate, swap_cost_rate=swap_cost_rate)
     policy = Agent(

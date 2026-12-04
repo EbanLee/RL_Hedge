@@ -28,6 +28,17 @@ def _holding_columns(bands):
     }
 
 
+def validation_diagnostics(holdings, hedge_effect):
+    return {
+        **{
+            f"validation_{name}": value for name, value in hedge_effect.items()
+            if name != "es_with_both"
+        },
+        "validation_holding_paths": holdings.shape[0],
+        **_holding_columns(_quantiles(holdings.flatten(0, 1))),
+    }
+
+
 def epoch_metrics(epoch, train_loss, validation, es_key, holdings, *, hedge_effect):
     """Summarize holdings across the sampled validation paths and hedge steps."""
     return {
@@ -37,12 +48,7 @@ def epoch_metrics(epoch, train_loss, validation, es_key, holdings, *, hedge_effe
         "validation_mean_pnl": validation["Mean P&L"],
         "validation_pnl_std": validation["P&L std"],
         "validation_mean_cost": validation["Mean cost"],
-        **{
-            f"validation_{name}": value for name, value in hedge_effect.items()
-            if name != "es_with_both"
-        },
-        "validation_holding_paths": holdings.shape[0],
-        **_holding_columns(_quantiles(holdings.flatten(0, 1))),
+        **validation_diagnostics(holdings, hedge_effect),
     }
 
 
@@ -90,7 +96,8 @@ def _plot_holdings(axis, x, rows, asset):
 
 
 def save_training_report(
-    run_dir, history, es_level, best_epoch, *, initial_stock_price, update_history=None
+    run_dir, history, es_level, best_epoch, *,
+    initial_stock_price, update_history=None, diagnostic_history=None,
 ):
     run_dir = Path(run_dir)
     if history:
@@ -103,7 +110,9 @@ def save_training_report(
     x_key = "update" if by_update else "epoch"
     train_key = "train_batch_es_over_s0" if by_update else "train_mean_batch_es_over_s0"
     loss_x = [row[x_key] for row in loss_rows]
-    epochs = [row["epoch"] for row in history]
+    diagnostic_rows = history if diagnostic_history is None else diagnostic_history
+    diagnostic_key = "epoch" if diagnostic_history is None else "update"
+    diagnostic_x = [row[diagnostic_key] for row in diagnostic_rows]
     es_label = f"ES{es_level * 100:g}"
 
     figure = Figure(figsize=(11.5, 9.5), layout="constrained")
@@ -149,30 +158,30 @@ def save_training_report(
     valid_percent_axis.set_ylabel(f"{es_label} (% of initial stock price)")
     valid_percent_axis.yaxis.set_major_formatter(PercentFormatter(xmax=100))
     for asset, quantity_axis in zip(ASSETS, holdings_axes):
-        _plot_holdings(quantity_axis, epochs, history, asset)
+        _plot_holdings(quantity_axis, diagnostic_x, diagnostic_rows, asset)
         quantity_axis.set_title(f"Validation {asset} holdings across paths and steps")
 
-    stock_reduction = [row["validation_stock_es_reduction"] for row in history]
-    swap_reduction = [row["validation_swap_es_reduction"] for row in history]
+    stock_reduction = [row["validation_stock_es_reduction"] for row in diagnostic_rows]
+    swap_reduction = [row["validation_swap_es_reduction"] for row in diagnostic_rows]
     effect_axis.axhline(0, color="#777777", linestyle=":", linewidth=1)
     effect_axis.set_ylabel(f"{es_label} reduction per option")
-    effect_axis.plot(epochs, stock_reduction, color=ASSET_COLORS["stock"],
+    effect_axis.plot(diagnostic_x, stock_reduction, color=ASSET_COLORS["stock"],
                      marker="o", markersize=3, label="Stock")
-    effect_axis.plot(epochs, swap_reduction, color=ASSET_COLORS["swap"],
+    effect_axis.plot(diagnostic_x, swap_reduction, color=ASSET_COLORS["swap"],
                      marker="o", markersize=3, label="Variance swap")
     effect_axis.set_title("Validation hedge contribution | Shared scale")
     effect_axis.legend(frameon=False)
     loss_axes = (train_axis, valid_axis)
-    epoch_axes = (*holdings_axes, effect_axis)
+    diagnostic_axes = (*holdings_axes, effect_axis)
 
     for axis in loss_axes:
         _style_axis(axis, "Training update" if by_update else "Epoch")
-    for axis in epoch_axes:
-        _style_axis(axis, "Epoch")
+    for axis in diagnostic_axes:
+        _style_axis(axis, "Epoch" if diagnostic_history is None else "Training update")
 
     if best_epoch is not None:
-        best_loss_x = next(row[x_key] for row in history if row["epoch"] == best_epoch)
-        for axes, x in ((loss_axes, best_loss_x), (epoch_axes, best_epoch)):
+        best_row = next(row for row in history if row["epoch"] == best_epoch)
+        for axes, x in ((loss_axes, best_row[x_key]), (diagnostic_axes, best_row[diagnostic_key])):
             for axis in axes:
                 axis.axvline(
                     x, color="#616161", linestyle="--", linewidth=1,
