@@ -7,7 +7,7 @@ from functions.data_loader import load_market
 
 ROOT_DIR = os.path.dirname(__file__)
 DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "fixed")
-RUN_ID = "20261120_181909_1e1e00d7"
+RUN_ID = "20261204_103901_0d4f1ebf"
 
 train_path = (
     os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")

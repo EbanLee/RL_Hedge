@@ -10,18 +10,18 @@ heston:
   mode: fixed  # fixed 또는 random
 
   fixed:
-    V0: 0.04  # 초기 분산
+    V0: 0.16  # 초기 분산
     kappa: 1.0  # 분산이 장기평균으로 돌아오는 속도
-    theta: 0.04 # 평균 장기 분산
+    theta: 0.16 # 평균 장기 분산
     xi: 2.0 # 분산의 변동성 (vol of vol)
     rho: -0.7 # 주가와 변동성의 상관
 
   # mode가 random일 때, 쓰는 범위
   ranges:
-    V0: [0.01, 0.09]
+    V0: [0.01, 0.36]
     kappa: [0.5, 3.0]
-    theta: [0.01, 0.09]
-    xi: [0.2, 2.0]
+    theta: [0.01, 0.36]
+    xi: [0.2, 3.0]
     rho: [-0.9, 0.3]
 
 dataset:
