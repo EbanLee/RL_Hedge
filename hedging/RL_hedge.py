@@ -102,7 +102,7 @@ class Agent(nn.Module):
         return output  # [B, 2]
 
 
-def build_dataset(market: dict) -> TensorDataset:
+def build_dataset(market: dict, swap_notation_price:float=1.0) -> TensorDataset:
     """
     market data를 받아서 한 경로에 대한
     (행사가 대비 현재가격 비율, 표준편차, swap가격, 잔여기간)과
@@ -116,7 +116,7 @@ def build_dataset(market: dict) -> TensorDataset:
     """
 
     stock = market["stock"].float()
-    swap = market["variance_swap"].float() * 200
+    swap = market["variance_swap"].float() * swap_notation_price
     strike = market["metadata"]["config"]["market"]["K"]
 
     spot = stock[:, :-1]
@@ -296,15 +296,15 @@ def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
         for name, value in scores.items()
     )
 
-def _build_loaders(train_data, test_data, config, seed):
-    full_train_dataset = build_dataset(train_data)
+def _build_loaders(train_data, test_data, config, swap_notation_price, seed):
+    full_train_dataset = build_dataset(train_data, swap_notation_price=swap_notation_price)
     val_size = max(1, min(10_000, len(full_train_dataset) // 10))
     train_dataset, valid_dataset = random_split(
         full_train_dataset,
         [len(full_train_dataset) - val_size, val_size],
         generator=torch.Generator().manual_seed(42),
     )
-    test_dataset = build_dataset(test_data)
+    test_dataset = build_dataset(test_data, swap_notation_price=swap_notation_price)
 
     torch.manual_seed(seed)
     train_loader = DataLoader(
@@ -548,13 +548,14 @@ def main() -> None:
     market_config = config.get("market", config)
     stock_cost_rate = market_config.get("stock_cost_rate")
     swap_cost_rate = market_config.get("swap_cost_rate")
+    swap_notation_price = market_config.get("swap_notation_price")
     if swap_cost_rate is None:
         swap_cost_rate = stock_cost_rate
 
     premium = train_data["payoff"].mean().item()
     initial_stock_price = train_data["stock"][0, 0].item()
     seed = config.get("seed", 1997)
-    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, seed)
+    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, swap_notation_price, seed)
 
     env = HedgeEnv(stock_cost_rate=stock_cost_rate, swap_cost_rate=swap_cost_rate)
     policy = Agent(
