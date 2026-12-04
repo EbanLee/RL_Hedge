@@ -200,7 +200,9 @@ def generate_market(config, *, show_progress=False):
                 - stock, variance, integrated_variance, variance_swap은 각각 (n_paths, n_steps + 1) 형태의 텐서
                 - payoff는 경로당 하나이며, 잔존 경로당 하나이며, time_to_maturity는 모든 경로에 공통인 연 단위 벡터
                 - params에는 경로별 Heston 모수
-            - metadata: 입력 설정의 복사본, 실제 사용한 시드, 경로 수, 실행 장치, 자료형, PyTorch 버전, 시뮬레이션 방법, 생성 시각, 스키마 버전
+            - metadata: 
+                - 입력 설정의 복사본, 실제 사용한 시드, 경로 수, 실행 장치, 자료형, PyTorch 버전, 시뮬레이션 방법, 생성 시각, 스키마 버전
+                - ⭐ 시장 생성 모수 확인 및 사용할 데이터 ID 지정용
 """
 
     device = DEVICE

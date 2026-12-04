@@ -61,6 +61,7 @@ class Agent(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int = 32):
         super().__init__()
 
+        # self.LN = nn.LayerNorm(input_dim)    # 입력 scale 맞추기
         self.linear1 = nn.Linear(input_dim, hidden_dim)
         self.Relu1 = nn.LeakyReLU()
         self.linear2 = nn.Linear(hidden_dim, hidden_dim)
@@ -69,6 +70,7 @@ class Agent(nn.Module):
         self.soft_plus = nn.Softplus()
 
         self.net = nn.Sequential(
+            # self.LN, 
             self.linear1,
             self.Relu1,
             self.linear2,
@@ -142,9 +144,10 @@ def train(
     optimizer: torch.optim.Optimizer,
     device,
     es_level: float,
-):
+) -> float:
     policy.train()
     tail_fraction = round(1.0 - es_level, 12)
+    batch_losses = []
 
     step = 0
     for batch in loader:
@@ -158,6 +161,7 @@ def train(
 
         tail_count = math.ceil(path_losses.numel() * tail_fraction)
         loss = path_losses.topk(tail_count).values.mean()
+        batch_losses.append(loss.detach())
 
         loss.backward()
         optimizer.step()
@@ -169,6 +173,8 @@ def train(
             )
         step += 1
 
+    return torch.stack(batch_losses).mean().item()
+
 
 def evaluate(
     env,
@@ -177,6 +183,8 @@ def evaluate(
     device,
     premium: float,
     es_level: float,
+    *,
+    holding_batches: list[torch.Tensor] | None = None,
 ) -> dict[str, float]:
     """
     전체 평가 경로에서 프리미엄을 포함한 만기 순손익의 평균과 표준편차, 손실 ES, 경로당 평균 거래비용을 반환합니다.
@@ -186,10 +194,24 @@ def evaluate(
     policy.eval()
 
     pnl_batches, cost_batches = [], []
+    paths_to_record = 2048 if holding_batches is not None else 0
+    recorded_actions = []
+
+    def record_action(*observation):
+        action = policy(*observation)
+        recorded_actions.append(action[:paths_to_record])
+        return action
+
     with torch.no_grad():
         for batch in loader:
             batch = [tensor.to(device) for tensor in batch]
-            rewards, costs = rollout(env, policy, batch)
+            acting_policy = record_action if paths_to_record else policy
+            rewards, costs = rollout(env, acting_policy, batch)
+            if holding_batches is not None and recorded_actions:
+                holdings = torch.stack(recorded_actions, dim=1).cpu()
+                holding_batches.append(holdings)
+                paths_to_record -= len(holdings)
+                recorded_actions.clear()
 
             # rewards에는 거래비용과 옵션 지급액이 이미 반영되어 있음
             pnl_batches.append((rewards + premium).cpu())
@@ -218,6 +240,8 @@ def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
     )
 
 if __name__ == "__main__":
+    from hedging.training_report import epoch_metrics, save_test_holdings, save_training_report
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(device)
 
@@ -234,15 +258,15 @@ if __name__ == "__main__":
     )
     
     """"""
-    for key, val in train_data.items():
-        print(key)
-        print(type(val))
-        if isinstance(val, torch.Tensor):
-            print(val.shape)
-        else:
-            print(val)
-        print()
-    print()
+    # for key, val in train_data.items():
+    #     print(key)
+    #     print(type(val))
+    #     if isinstance(val, torch.Tensor):
+    #         print(val.shape)
+    #     else:
+    #         print(val)
+    #     print()
+    # print()
     """"""
 
     market_config = config.get("market", config)
@@ -291,26 +315,39 @@ if __name__ == "__main__":
 
     optimizer = torch.optim.AdamW(policy.parameters(), lr=lr)
 
-    run_dir = os.path.join(ROOT_DIR, "models", "rl_hedge", f"{data_id}_{uuid4().hex[:8]}")
-    os.makedirs(run_dir, exist_ok=True)
+    run_name = (
+        f"{data_id}_h{policy.linear1.out_features}_bs{batch_size}"
+        f"_lr{lr}_es{ES_level * 100:g}_ep{epoch}_seed{seed}"
+        f"_sc{stock_cost_rate}_swc{swap_cost_rate}"
+        f"_{uuid4().hex[:8]}"
+    )
+
+    run_dir = os.path.join(ROOT_DIR, "models", "rl_hedge", run_name)
+    os.makedirs(run_dir)
 
     best_path = os.path.join(run_dir, "best.pt")    # 가장 좋은 모델 저장
     temp_path = os.path.join(run_dir, "best.tmp")   # 가장 좋은 모델 임시 파일 저장
 
     best_valid_es = float("inf")
+    best_epoch = None
     stale_epochs = 0
     patience = config.get("early_stop_patience")
+    history = []
 
     if epoch < 1 or (patience is not None and patience < 1):
         raise ValueError("epoch and early_stop_patience must be positive")
     
     # train 루프
     for epo in tqdm(range(1, epoch+1), desc="Progress"):
-        train(env, policy, train_loader, optimizer, device, ES_level)
+        train_loss = train(env, policy, train_loader, optimizer, device, ES_level)
 
         # eval
         # 기존 비교군의 기본값과 동일하게 학습 데이터의 평균 지급액을 사용
-        val_scores = evaluate(env, policy, valid_loader, device, premium, ES_level)
+        valid_holdings = []
+        val_scores = evaluate(
+            env, policy, valid_loader, device, premium, ES_level,
+            holding_batches=valid_holdings,
+        )
 
         tqdm.write(
             f"\nValid Result (include premium) | Epoch {epo}/{epoch}\n"
@@ -338,10 +375,16 @@ if __name__ == "__main__":
             )
             os.replace(temp_path, best_path)    # 임시 저장 파일을 실제 저장으로 변경
             best_valid_es = valid_es
+            best_epoch = epo
             stale_epochs = 0
             tqdm.write(f"Saved best epoch {epo} | {es_key}={valid_es:.6f}")
         else:
             stale_epochs += 1
+
+        history.append(epoch_metrics(
+            epo, train_loss, val_scores, es_key, torch.cat(valid_holdings),
+        ))
+        save_training_report(run_dir, history, ES_level, best_epoch)
 
         if patience is not None and stale_epochs >= patience:
             tqdm.write(f"Early stop at epoch {epo}")
@@ -352,7 +395,14 @@ if __name__ == "__main__":
     policy.load_state_dict(checkpoint["policy_state_dict"])
     print(f"Best checkpoint: {best_path} | epoch {checkpoint['epoch']}")
 
-    scores = evaluate(env, policy, test_loader, device, premium, ES_level)
+    test_holdings = []
+    scores = evaluate(
+        env, policy, test_loader, device, premium, ES_level,
+        holding_batches=test_holdings,
+    )
+    save_test_holdings(
+        run_dir, torch.cat(test_holdings), checkpoint["epoch"], es_key, scores[es_key],
+    )
 
     print(f"\nTest results (include premium) | {len(test_dataset):,} paths")
     print(f"Premium per option: {premium:.6f}")
