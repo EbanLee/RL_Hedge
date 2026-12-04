@@ -3,6 +3,7 @@ data_id: "20261201_201822_fd43b7a7"
 
 input_dim: 6
 hidden_dim: 64
+block_num: 1
 batch_size: 2048
 epoch: 15
 lr: 0.004
@@ -17,3 +18,4 @@ early_stop_patience: 6
 market:
   stock_cost_rate: 0.0005   # 슬리피지 등 반영하여 0.05%로 설정 (대형주: 0.01 ~ 0.1%, 중소형주: 0.1 ~ 1%)
   swap_cost_rate: null    # null이면 stock과 같은 비율
+  swap_notation_price: 200.0

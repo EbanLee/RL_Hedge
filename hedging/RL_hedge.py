@@ -74,20 +74,21 @@ class ResBlock(nn.Module):
 
 
 class Agent(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int = 32, drop_rate=0.2):
+    def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=1, drop_rate=0.2):
         super().__init__()
 
         self.linear1 = nn.Linear(input_dim, hidden_dim)
-        mlp_block = ResBlock(hidden_dim, drop_rate)
         self.linear2 = nn.Linear(hidden_dim, 2)
 
         self.activation_fn = nn.LeakyReLU()
         self.soft_plus = nn.Softplus()
 
+        mlp_blocks = [ResBlock(hidden_dim, drop_rate) for _ in range(block_num)]
+
         self.net = nn.Sequential(
             self.linear1,
             self.activation_fn,
-            mlp_block,
+            *mlp_blocks,
             self.linear2,
             self.soft_plus,
         )
@@ -165,7 +166,7 @@ def train(
     tail_fraction = round(1.0 - es_level, 12)
     batch_losses = []
 
-    for batch_index, batch in enumerate(loader, start=1):
+    for batch_index, batch in enumerate(loader):
         batch = [tensor.to(device) for tensor in batch]
         optimizer.zero_grad()
 
@@ -322,7 +323,7 @@ def _build_loaders(train_data, test_data, config, seed):
 def _create_run_directory(root_dir, config, policy, env, seed):
     # 모델 저장 폴더 이름
     run_name = (
-        f"Res_swap200_h{policy.linear1.out_features}_bs{config['batch_size']}_{config['data_id']}"
+        f"Res_swap200_h{policy.linear1.out_features}_depth{config["block_num"]}_bs{config['batch_size']}_{config['data_id']}"
         f"_lr{config['lr']}_es{config['ES_level'] * 100:g}_ep{config['epoch']}_seed{seed}"
         f"_sc{env.stock_cost_rate}_swc{env.swap_cost_rate}"
         f"_{uuid4().hex[:8]}"
@@ -449,7 +450,7 @@ def _fit_model(
         )
         tqdm.write(
             f"Valid | step {update:,}\n"
-            f"{format_scores(scores, initial_stock_price)}"
+            f"{format_scores(scores, initial_stock_price)}\n"
         )
         save_current_report()
 
@@ -479,7 +480,7 @@ def _fit_model(
         )
         tqdm.write(
             f"\nValid Result (include premium) | Epoch {epo}/{epoch}\n"
-            f"{format_scores(val_scores, initial_stock_price)}\n"
+            f"{format_scores(val_scores, initial_stock_price)}\n\n"
         )
 
         last_update = epo * updates_per_epoch
@@ -508,7 +509,7 @@ def _fit_model(
         save_step_holdings(run_dir, step_history)
 
         if patience is not None and stale_epochs >= patience:
-            tqdm.write(f"Early stop at epoch {epo}")
+            tqdm.write(f"!!! Early stop at epoch {epo} !!!")
             break
 
     return best_path
@@ -581,6 +582,7 @@ def main() -> None:
     policy = Agent(
         input_dim=config["input_dim"],
         hidden_dim=config["hidden_dim"],
+        block_num = config["block_num"],
         drop_rate=config["drop_rate"],
     )
     policy.to(device)
