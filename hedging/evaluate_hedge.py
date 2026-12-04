@@ -5,41 +5,15 @@ from pathlib import Path
 import torch
 from yaml import YAMLError
 
-from hedging.baselines import bs_delta_hedge, no_hedge, no_trade_band_hedge
-from functions.pnl import compute_pnl
-from functions.data_loader import load_market
+from functions.data_loader import load_market, sample_market
+from functions.pnl import compute_pnl, summarize_pnl
+from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
 from hedging.variance_hedge import fit_swap_weights, swap_basis_gains, swap_features
 from utils.file_utils import load_yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = REPO_ROOT / "hedging" / "configs" / "evaluate.yaml"
-
-
-def summarize_pnl(
-    net_pnl: torch.Tensor, transaction_cost: torch.Tensor
-) -> tuple[float, float, float, float]:
-    """Report mean P&L, its standard deviation, loss ES95, and mean cost."""
-    # Weight the last observation by its share of the worst 5% of outcomes.
-    tail_mass = net_pnl.numel() / 20
-    tail_count = math.ceil(tail_mass)
-    tail_losses = (-net_pnl).topk(tail_count).values
-    last_weight = tail_mass - (tail_count - 1)
-    es95 = (tail_losses[:-1].sum() + last_weight * tail_losses[-1]) / tail_mass
-    return (
-        net_pnl.mean().item(),
-        net_pnl.std(unbiased=False).item(),
-        es95.item(),
-        transaction_cost.mean().item(),
-    )
-
-
-def bs_positions(market):
-    stock = market["stock"]
-    strike = market["metadata"]["config"]["market"]["K"]
-    return bs_delta_hedge(
-        stock, market["variance"], market["time_to_maturity"], strike=strike
-    )
 
 
 def positions_with_bands(target, widths, rule):
@@ -64,19 +38,6 @@ def stock_candidates(market, args, heston=None):
     for policy, target in targets.items():
         for suffix, positions in positions_with_bands(target, args.band_widths, args.band_rule):
             yield policy, f"{policy}{suffix}", positions
-
-
-def sample_market(market, count, seed):
-    if count is None or count >= len(market["stock"]):
-        return market
-
-    generator = torch.Generator().manual_seed(seed)
-    index = torch.randperm(len(market["stock"]), generator=generator)[:count]
-    path_keys = ("stock", "variance", "variance_swap", "integrated_variance", "payoff", "path_indices")
-    selected = {key: market[key][index] for key in path_keys if key in market}
-    if "params" in market:
-        selected["params"] = {name: value[index] for name, value in market["params"].items()}
-    return {**market, **selected}
 
 
 def format_metrics(amounts, premium, width):

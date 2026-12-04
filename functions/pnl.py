@@ -58,3 +58,21 @@ def compute_pnl(
         "transaction_cost": transaction_cost,
         "net_pnl": premium - payoff + hedge_gain - transaction_cost,
     }
+
+
+def summarize_pnl(
+    net_pnl: torch.Tensor, transaction_cost: torch.Tensor
+) -> tuple[float, float, float, float]:
+    """Report mean P&L, its standard deviation, loss ES95, and mean cost."""
+    # Weight the last observation by its share of the worst 5% of outcomes.
+    tail_mass = net_pnl.numel() / 20
+    tail_count = math.ceil(tail_mass)
+    tail_losses = (-net_pnl).topk(tail_count).values
+    last_weight = tail_mass - (tail_count - 1)
+    es95 = (tail_losses[:-1].sum() + last_weight * tail_losses[-1]) / tail_mass
+    return (
+        net_pnl.mean().item(),
+        net_pnl.std(unbiased=False).item(),
+        es95.item(),
+        transaction_cost.mean().item(),
+    )

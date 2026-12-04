@@ -40,3 +40,16 @@ def load_market(data_path, split="train"):
         raise ValueError("Invalid maturity shape")
 
     return data
+
+
+def sample_market(market, count, seed):
+    if count is None or count >= len(market["stock"]):
+        return market
+
+    generator = torch.Generator().manual_seed(seed)
+    index = torch.randperm(len(market["stock"]), generator=generator)[:count]
+    path_keys = ("stock", "variance", "variance_swap", "integrated_variance", "payoff", "path_indices")
+    selected = {key: market[key][index] for key in path_keys if key in market}
+    if "params" in market:
+        selected["params"] = {name: value[index] for name, value in market["params"].items()}
+    return {**market, **selected}

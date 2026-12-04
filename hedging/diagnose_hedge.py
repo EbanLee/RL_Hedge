@@ -7,10 +7,10 @@ import torch
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from functions.data_loader import load_market
-from functions.pnl import compute_pnl
-from hedging.evaluate_hedge import bs_positions, sample_market, summarize_pnl
-from hedging.RL_hedge import Agent, HedgeEnv, build_dataset, rollout
+from functions.data_loader import load_market, sample_market
+from functions.pnl import compute_pnl, summarize_pnl
+from hedging.baselines import bs_positions
+from hedging.rl_core import Agent, HedgeEnv, build_dataset, rollout
 from utils.file_utils import load_yaml
 
 
