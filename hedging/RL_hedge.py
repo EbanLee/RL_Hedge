@@ -230,7 +230,7 @@ def _fit_model(
         save_step_holdings(run_dir, step_history)
 
         if patience is not None and stale_epochs >= patience:
-            tqdm.write(f"!!! Early stop at epoch {epo} !!!")
+            tqdm.write(f"!!! Early stop at epoch {epo} !!!\n")
             break
 
     return best_path
