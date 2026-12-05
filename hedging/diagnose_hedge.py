@@ -1,7 +1,9 @@
-"""RL과 다른 Hedge들의 헤지 수량 비교 시각화"""
+"""RL과 기준 헤지 전략의 수량, 거래비용, 꼬리손실을 비교합니다."""
 
 from argparse import ArgumentParser
+from math import isfinite
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -9,12 +11,28 @@ from matplotlib.figure import Figure
 
 from functions.data_loader import load_market, sample_market
 from functions.pnl import compute_pnl, summarize_pnl
-from hedging.baselines import bs_positions
+from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
 from hedging.rl_core import Agent, HedgeEnv, build_dataset, rollout
 from utils.file_utils import load_yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+RL_COLOR = "#126862"
+BS_COLOR = "#9b5a22"
+HESTON_COLOR = "#4d59a8"
+
+
+class Performance(NamedTuple):
+    es95_before_fees: float
+    es95_after_fees: float
+    mean_loss_before_fees: float
+    mean_loss_after_fees: float
+    mean_stock_fee: float
+    mean_swap_fee: float
+
+    @property
+    def mean_fee(self):
+        return self.mean_stock_fee + self.mean_swap_fee
 
 
 @torch.inference_mode()
@@ -80,56 +98,182 @@ def print_market_groups(states, holdings, step):
             print(f"{name + ' ' + label:<23} {mask.sum().item():>7} {row}")
 
 
-def print_performance(market, holdings, checkpoint):
-    premium = checkpoint.get("premium", 0.0)
-    stock_rate = checkpoint["stock_cost_rate"]
-    swap_rate = checkpoint["swap_cost_rate"]
-    payoff = market["payoff"]
-    strategies = (
-        ("BS delta", "BS delta", None),
-        ("Heston delta + Heston swap", "Heston delta", "Heston swap"),
-        ("RL stock + RL swap", "RL stock", "RL swap"),
-    )
+def comparison_positions(stock_prices, holdings, band_width, swap_band_width):
+    bs_delta = holdings["BS delta"]
+    strategies = {
+        "No hedge": (no_hedge(stock_prices), None),
+        "BS delta": (bs_delta, None),
+        "BS delta (band)": (no_trade_band_hedge(bs_delta, band_width=band_width), None),
+    }
+    if "Heston delta" in holdings:
+        delta, swap = holdings["Heston delta"], holdings["Heston swap"]
+        banded_delta = no_trade_band_hedge(delta, band_width=band_width)
+        banded_swap = no_trade_band_hedge(swap, band_width=swap_band_width)
+        strategies.update({
+            "Heston stock only": (delta, None),
+            "Heston stock only (band)": (banded_delta, None),
+            "Heston stock + swap": (delta, swap),
+            "Heston stock + swap (bands)": (banded_delta, banded_swap),
+        })
+    strategies["RL stock + RL swap"] = (holdings["RL stock"], holdings["RL swap"])
+    return strategies
 
-    print(
-        f"\nPer-option P&L | Premium {premium:.6f} | "
-        f"Stock fee {stock_rate:.3%} | Swap fee {swap_rate:.3%}"
-    )
-    if "premium" not in checkpoint:
-        print("Premium defaults to 0 for this checkpoint.")
-    print(
-        f"{'Strategy':<28} {'Mean P&L':>12} {'P&L std':>12} "
-        f"{'Loss ES95':>12} {'Mean cost':>12}"
-    )
-    for label, stock_name, swap_name in strategies:
+
+def evaluate_performance(market, strategies, premium, fee_scenarios):
+    """Evaluate fixed hedge quantities before fees and after each fee scenario."""
+    payoff = market["payoff"]
+    unhedged_pnl = premium - payoff
+    zero = torch.zeros_like(payoff)
+    results = {fees: {} for fees in fee_scenarios}
+
+    for name, (stock_positions, swap_positions) in strategies.items():
+        # At a unit fee rate, transaction cost equals traded notional.
         stock = compute_pnl(
-            market["stock"], holdings[stock_name], payoff,
-            premium=premium, cost_rate=stock_rate,
+            market["stock"], stock_positions, payoff, premium=premium, cost_rate=1.0,
         )
-        pnl, costs = stock["net_pnl"], stock["transaction_cost"]
-        if swap_name is not None:
+        gross_pnl = unhedged_pnl + stock["hedge_gain"]
+        stock_notional = stock["transaction_cost"]
+        swap_notional = zero
+        if swap_positions is not None:
             swap = compute_pnl(
-                market["variance_swap"], holdings[swap_name], torch.zeros_like(payoff),
-                cost_rate=swap_rate, charge_closing_cost=False,
+                market["variance_swap"], swap_positions, zero,
+                cost_rate=1.0, charge_closing_cost=False,
             )
-            pnl = pnl + swap["net_pnl"]
-            costs = costs + swap["transaction_cost"]
-        metrics = summarize_pnl(pnl, costs)
-        print(f"{label:<28} " + " ".join(f"{value:>12.6f}" for value in metrics))
+            gross_pnl = gross_pnl + swap["hedge_gain"]
+            swap_notional = swap["transaction_cost"]
+
+        mean_before, _, es_before, _ = summarize_pnl(gross_pnl, zero)
+        for (stock_rate, swap_rate), scores in results.items():
+            stock_fee = stock_rate * stock_notional
+            swap_fee = swap_rate * swap_notional
+            fees = stock_fee + swap_fee
+            mean_after, _, es_after, _ = summarize_pnl(gross_pnl - fees, fees)
+            scores[name] = Performance(
+                es_before, es_after, -mean_before, -mean_after,
+                stock_fee.mean().item(), swap_fee.mean().item(),
+            )
+    return results
+
+
+def print_performance(results, premium):
+    comparisons = (
+        ("Add BS stock band", "BS delta", "BS delta (band)"),
+        ("Add Heston stock band", "Heston stock only", "Heston stock only (band)"),
+        ("Add Heston swap", "Heston stock only", "Heston stock + swap"),
+        ("Add Heston stock and swap bands", "Heston stock + swap", "Heston stock + swap (bands)"),
+        ("Use RL instead of banded Heston", "Heston stock + swap (bands)", "RL stock + RL swap"),
+    )
+    for (stock_rate, swap_rate), scores in results.items():
+        unhedged = scores["No hedge"]
+        print(
+            f"\nMaturity results per option | Premium {premium:.6f} | "
+            f"Stock fee {stock_rate:.3%} | Swap fee {swap_rate:.3%}"
+        )
+        print(
+            f"{'Strategy':<29} {'ES95 pre':>10} {'ES95 net':>10} {'ES95 cut':>10} "
+            f"{'Mean L pre':>10} {'Mean L net':>10} {'Mean L cut':>10} {'Mean fee':>10}"
+        )
+        for name, score in scores.items():
+            es_cut = unhedged.es95_after_fees - score.es95_after_fees
+            mean_cut = unhedged.mean_loss_after_fees - score.mean_loss_after_fees
+            print(
+                f"{name:<29} {score.es95_before_fees:>10.5f} {score.es95_after_fees:>10.5f} "
+                f"{es_cut:>+10.5f} {score.mean_loss_before_fees:>10.5f} "
+                f"{score.mean_loss_after_fees:>10.5f} {mean_cut:>+10.5f} {score.mean_fee:>10.5f}"
+            )
+        print("Cuts measure the reduction versus no hedge. Mean L is signed mean loss.")
+        print(
+            f"\n{'Change vs matching baseline':<35} {'ES95 change':>12} "
+            f"{'Mean L change':>14} {'Fee change':>12}"
+        )
+        for label, base, variant in comparisons:
+            if base not in scores or variant not in scores:
+                continue
+            before, after = scores[base], scores[variant]
+            print(
+                f"{label:<35} {after.es95_after_fees - before.es95_after_fees:>+12.5f} "
+                f"{after.mean_loss_after_fees - before.mean_loss_after_fees:>+14.5f} "
+                f"{after.mean_fee - before.mean_fee:>+12.5f}"
+            )
+
+
+def label_amounts(axis, rows, amounts):
+    for row, amount in zip(rows, amounts, strict=True):
+        axis.annotate(
+            f"{amount:.3f}", (amount, row), xytext=(7, 0), textcoords="offset points",
+            va="center", fontsize=8,
+        )
+    axis.margins(x=0.22)
+
+
+def plot_loss_comparison(axis, rows, before, after, unhedged):
+    axis.axvline(unhedged, color="#7a828c", linestyle="--", linewidth=1.2, label="No hedge")
+    axis.hlines(rows, before, after, color="#9eacbe", linewidth=1.5)
+    axis.scatter(
+        before, rows, facecolors="white", edgecolors=RL_COLOR, s=62,
+        zorder=3, label="Before fees",
+    )
+    axis.scatter(after, rows, color=RL_COLOR, marker="D", s=30, zorder=4, label="After fees")
+    label_amounts(axis, rows, after)
+
+
+def save_performance_plot(results, path, *, n_paths, premium, band_width, swap_band_width):
+    figure = Figure(figsize=(13.5, 1.5 + 3.6 * len(results)), layout="constrained")
+    FigureCanvasAgg(figure)
+    axes = figure.subplots(len(results), 3, sharex="col", sharey=True, squeeze=False)
+
+    for row_axes, ((stock_rate, swap_rate), scores) in zip(axes, results.items(), strict=True):
+        es_axis, mean_axis, fee_axis = row_axes
+        unhedged = scores["No hedge"]
+        rows = range(len(scores))
+        metrics = list(scores.values())
+        plot_loss_comparison(
+            es_axis, rows, [score.es95_before_fees for score in metrics],
+            [score.es95_after_fees for score in metrics], unhedged.es95_after_fees,
+        )
+        plot_loss_comparison(
+            mean_axis, rows, [score.mean_loss_before_fees for score in metrics],
+            [score.mean_loss_after_fees for score in metrics], unhedged.mean_loss_after_fees,
+        )
+        stock_fees = [score.mean_stock_fee for score in metrics]
+        swap_fees = [score.mean_swap_fee for score in metrics]
+        fee_axis.barh(rows, stock_fees, height=0.6, color="#5171a1", label="Stock fees")
+        fee_axis.barh(rows, swap_fees, left=stock_fees, height=0.6, color="#c58b43", label="Swap fees")
+        label_amounts(fee_axis, rows, [score.mean_fee for score in metrics])
+        es_axis.set_title("Loss ES95")
+        mean_axis.set_title(f"Stock fee {stock_rate:.3%} · Swap fee {swap_rate:.3%}\nMean loss")
+        fee_axis.set_title("Mean transaction cost")
+        es_axis.set_yticks(rows, list(scores))
+        for axis in row_axes:
+            axis.set_axisbelow(True)
+            axis.grid(axis="x", alpha=0.24)
+    axes[0, 0].set_ylim(len(scores) - 0.5, -0.5)
+    axes[0, 2].set_xlim(left=0)
+
+    for axis in axes[-1]:
+        axis.set_xlabel("Amount per option")
+    loss_handles, loss_labels = axes[0, 0].get_legend_handles_labels()
+    fee_handles, fee_labels = axes[0, 2].get_legend_handles_labels()
+    figure.legend(
+        loss_handles + fee_handles, loss_labels + fee_labels,
+        loc="outside lower center", ncols=5, frameon=False,
+    )
+    figure.suptitle(
+        f"Maturity hedge comparison · {n_paths:,} test paths · Premium {premium:.6f}\n"
+        f"Band half-widths · Stock {band_width:g} shares · Swap {swap_band_width:g} base units"
+    )
+    figure.savefig(path, dpi=160)
 
 
 def save_plot(bands, states, holdings, step, path):
     figure = Figure(figsize=(11, 7), layout="constrained")
     FigureCanvasAgg(figure)
     (stock_time, swap_time), (stock_state, swap_state) = figure.subplots(2, 2)
-    rl_color = "#126862"
-    bs_color = "#9b5a22"
-    heston_color = "#4d59a8"
-    stock_series = [("BS delta", bs_color), ("RL stock", rl_color)]
-    swap_series = [("RL swap", rl_color)]
+    stock_series = [("BS delta", BS_COLOR), ("RL stock", RL_COLOR)]
+    swap_series = [("RL swap", RL_COLOR)]
     if "Heston delta" in holdings:
-        stock_series.append(("Heston delta", heston_color))
-        swap_series.append(("Heston swap", heston_color))
+        stock_series.append(("Heston delta", HESTON_COLOR))
+        swap_series.append(("Heston swap", HESTON_COLOR))
 
     for axis, series in ((stock_time, stock_series), (swap_time, swap_series)):
         for name, color in series:
@@ -199,11 +343,30 @@ def main():
         "--with-heston", action="store_true", help="Include Heston delta and swap", default=True,
     )
     parser.add_argument("--workers", type=int, default=4, help="Heston CPU workers")
+    parser.add_argument(
+        "--band-width", type=float, default=0.05,
+        help="BS and Heston stock band half-width in shares (default: 0.05).",
+    )
+    parser.add_argument(
+        "--swap-band-width", type=float, default=20.0,
+        help="Heston swap band half-width in base swap units (default: 20).",
+    )
+    parser.add_argument(
+        "--cost-rates", type=float, nargs="+", metavar="RATE",
+        help="Reprice fixed holdings at each rate, applied to both stock and swap. "
+             "By default use the checkpoint's fees.",
+    )
     args = parser.parse_args()
     if args.paths < 1:
         parser.error("--paths must be positive")
     if args.workers < 1:
         parser.error("--workers must be positive")
+    if not isfinite(args.band_width) or args.band_width < 0:
+        parser.error("--band-width must be finite and nonnegative")
+    if not isfinite(args.swap_band_width) or args.swap_band_width < 0:
+        parser.error("--swap-band-width must be finite and nonnegative")
+    if args.cost_rates and any(not isfinite(rate) or rate < 0 for rate in args.cost_rates):
+        parser.error("--cost-rates must be finite and nonnegative")
 
     checkpoint = torch.load(f"models/rl_hedge/{args.checkpoint}/best.pt", map_location="cpu", weights_only=True)
     swap_notional = checkpoint.get("swap_notional")
@@ -265,16 +428,35 @@ def main():
     print(f"Checkpoint {args.checkpoint} | {n_paths:,} test paths | {n_steps} hedge steps")
     print_summary(bands, step)
     print_market_groups(states, holdings, step)
-    if args.with_heston:
-        print_performance(market, holdings, checkpoint)
+
+    premium = checkpoint.get("premium", 0.0)
+    if "premium" not in checkpoint:
+        print("Premium defaults to 0 for this checkpoint.")
+    fee_scenarios = [(checkpoint["stock_cost_rate"], checkpoint["swap_cost_rate"])]
+    if args.cost_rates:
+        fee_scenarios = [(rate, rate) for rate in dict.fromkeys(args.cost_rates)]
+    strategies = comparison_positions(
+        market["stock"], holdings, args.band_width, args.swap_band_width,
+    )
+    performance = evaluate_performance(market, strategies, premium, fee_scenarios)
+    print_performance(performance, premium)
 
     suffix = "_with_heston" if args.with_heston else ""
     file_name = args.checkpoint.with_name(
         f"{args.checkpoint.stem}_hedge_quantities_step_{step:02d}{suffix}.png"
     )
     save_path = REPO_ROOT / Path("diagnose_graph")
-    save_plot(bands, states, holdings, step, save_path / file_name)
+    quantities_path = save_path / file_name
+    quantities_path.parent.mkdir(parents=True, exist_ok=True)
+    save_plot(bands, states, holdings, step, quantities_path)
     print(f"Saved {file_name}")
+
+    performance_path = save_path / f"{args.checkpoint.name}_hedge_performance.png"
+    save_performance_plot(
+        performance, performance_path, n_paths=n_paths, premium=premium,
+        band_width=args.band_width, swap_band_width=args.swap_band_width,
+    )
+    print(f"Saved {performance_path.name}")
 
 
 if __name__ == "__main__":

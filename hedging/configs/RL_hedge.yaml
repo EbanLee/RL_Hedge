@@ -8,11 +8,11 @@ batch_size: 2048
 epoch: 15
 ES_level: 0.95
 drop_rate: 0.1  # 현재 주석처리로 적용 X
-lr: 1.0e-3
+lr: 0.007
 lr_scheduler:   # null이면 스케쥴러 안씀
-  warmup_ratio: 0.05
+  warmup_ratio: 0.06
   start_factor: 0.1
-  min_lr: 1.0e-5
+  min_lr: 0.00003
 
 eval_batch_size: 5000
 

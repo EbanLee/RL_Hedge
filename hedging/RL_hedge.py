@@ -268,7 +268,7 @@ def _fit_model(
 
         if scheduler is not None and epo < epoch:
             previous_lr = optimizer.param_groups[0]["lr"]
-            scheduler.step(valid_es)
+            scheduler.step()
             current_lr = optimizer.param_groups[0]["lr"]
             if current_lr < previous_lr:
                 tqdm.write(f"LR reduced | Epoch {epo} | {previous_lr:g} -> {current_lr:g}")
