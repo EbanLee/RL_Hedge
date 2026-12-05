@@ -177,9 +177,7 @@ def train(
 
         loss.backward()
         optimizer.step()
-        loss.backward()
-        optimizer.step()
-
+        
         if scheduler is not None:
             scheduler.step()
 
