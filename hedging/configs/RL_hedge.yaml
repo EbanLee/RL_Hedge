@@ -12,7 +12,7 @@ lr: 0.007
 lr_scheduler:   # null이면 스케쥴러 안씀
   warmup_ratio: 0.06
   start_factor: 0.1
-  min_lr: 0.00003
+  min_lr: 0.00001
 
 eval_batch_size: 5000
 

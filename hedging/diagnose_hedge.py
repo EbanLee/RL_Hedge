@@ -5,9 +5,11 @@ from math import isfinite
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
 import torch
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 
 from functions.data_loader import load_market, sample_market
 from functions.pnl import compute_pnl, summarize_pnl
@@ -265,15 +267,48 @@ def save_performance_plot(results, path, *, n_paths, premium, band_width, swap_b
     figure.savefig(path, dpi=160)
 
 
+def plot_binned_holdings(axis, state, holdings, series, cutpoints, *, show_range=False):
+    """Plot per-bin medians, leaving gaps for bins with fewer than five paths."""
+    cutpoints = np.unique(cutpoints)
+    bins = np.searchsorted(cutpoints, state)
+    centers = np.full(len(cutpoints) + 1, np.nan)
+    values = np.column_stack([holdings[name] for name, _ in series])
+    quantiles = np.full((3, len(centers), len(series)), np.nan)
+
+    for index in range(len(centers)):
+        mask = bins == index
+        if mask.sum() < 5:
+            continue
+        centers[index] = np.median(state[mask])
+        quantiles[:, index] = np.quantile(values[mask], [0.1, 0.5, 0.9], axis=0)
+
+    if np.isnan(centers).all():
+        axis.text(
+            0.5, 0.5, "Insufficient paths", ha="center", va="center",
+            transform=axis.transAxes,
+        )
+        return
+
+    for index, (name, color) in enumerate(series):
+        p10, p50, p90 = quantiles[:, :, index]
+        if show_range:
+            axis.fill_between(centers, p10, p90, color=color, alpha=0.12)
+        axis.plot(centers, p50, marker="o", markersize=3, label=name, color=color)
+
+
 def save_plot(bands, states, holdings, step, path):
-    figure = Figure(figsize=(11, 7), layout="constrained")
-    FigureCanvasAgg(figure)
-    (stock_time, swap_time), (stock_state, swap_state) = figure.subplots(2, 2)
     stock_series = [("BS delta", BS_COLOR), ("RL stock", RL_COLOR)]
     swap_series = [("RL swap", RL_COLOR)]
     if "Heston delta" in holdings:
         stock_series.append(("Heston delta", HESTON_COLOR))
         swap_series.append(("Heston swap", HESTON_COLOR))
+
+    figure = Figure(figsize=(14, 7), layout="constrained")
+    FigureCanvasAgg(figure)
+    grid = figure.add_gridspec(2, 2)
+    stock_time = figure.add_subplot(grid[0, 0])
+    swap_time = figure.add_subplot(grid[0, 1])
+    stock_state = figure.add_subplot(grid[1, 0])
 
     for axis, series in ((stock_time, stock_series), (swap_time, swap_series)):
         for name, color in series:
@@ -284,43 +319,50 @@ def save_plot(bands, states, holdings, step, path):
 
     for axis, title, ylabel in (
         (stock_time, "Stock hedge by time", "Shares per option"),
-        (swap_time, "Variance-swap hedge by time", "Swap units per option"),
+        (swap_time, "Variance-swap hedge by time", "Swap units per option (notional 1)"),
     ):
         axis.axvline(step, color="#757575", linestyle="--", linewidth=0.8)
         axis.set(title=title, xlabel="Hedge step", ylabel=ylabel)
         axis.legend(frameon=False)
 
-    moneyness = states["S / K"][:, step]
-    volatility = states["Volatility (%)"][:, step]
-    for name, color in stock_series:
-        stock_state.scatter(
-            moneyness, holdings[name][:, step], s=10, alpha=0.25, color=color,
-            label=name,
-        )
+    moneyness = states["S / K"][:, step].numpy()
+    volatility = states["Volatility (%)"][:, step].numpy()
+    snapshot = {name: values[:, step].numpy() for name, values in holdings.items()}
+    stock_cuts = np.linspace(moneyness.min(), moneyness.max(), 13)[1:-1]
+    plot_binned_holdings(
+        stock_state, moneyness, snapshot, stock_series, stock_cuts, show_range=True,
+    )
+    stock_state.axvline(1.0, color="#757575", linestyle="--", linewidth=0.8)
     stock_state.set(
-        title=f"Stock hedge at step {step}",
+        title=f"Stock hedge by moneyness · Step {step}",
         xlabel="Stock price / strike",
         ylabel="Shares per option",
     )
-    stock_state.legend(frameon=False)
 
-    for name, color in swap_series:
-        swap_state.scatter(
-            volatility, holdings[name][:, step], s=10, alpha=0.25, color=color,
-            label=name,
-        )
-    swap_state.set(
-        title=f"Variance-swap hedge at step {step}",
-        xlabel="Instantaneous volatility (%)",
-        ylabel="Swap units per option",
+    swap_group = figure.add_subfigure(grid[1, 1])
+    swap_group.suptitle(f"Variance-swap hedge by volatility · Step {step}")
+    swap_axes = swap_group.subplots(1, 3, sharex=True, sharey=True)
+    groups = (
+        ("S/K < 0.98", moneyness < 0.98),
+        ("0.98 ≤ S/K ≤ 1.02", (moneyness >= 0.98) & (moneyness <= 1.02)),
+        ("S/K > 1.02", moneyness > 1.02),
     )
-    if len(swap_series) > 1:
-        swap_state.legend(frameon=False)
+    # Use common volatility bins for all groups, with a bin for zero volatility.
+    vol_cuts = np.linspace(0.0, volatility.max(), 9)[:-1]
+    for axis, (label, mask) in zip(swap_axes, groups, strict=True):
+        group_holdings = {name: snapshot[name][mask] for name, _ in swap_series}
+        plot_binned_holdings(axis, volatility[mask], group_holdings, swap_series, vol_cuts)
+        axis.set(title=f"{label}\n{mask.sum():,} paths", xlabel="Volatility (%)")
+    swap_axes[0].set_ylabel("Swap units (notional 1)")
+    swap_axes[0].xaxis.set_major_locator(MaxNLocator(nbins=4))
 
     for axis in figure.axes:
         axis.grid(alpha=0.2)
         axis.set_axisbelow(True)
-    figure.suptitle("Hedge quantities across test paths | P50 line and P10–P90 range")
+    figure.suptitle(
+        f"Hedge diagnostics on {len(moneyness):,} test paths\n"
+        "Lines show medians in holdings panels; shaded areas show P10–P90"
+    )
     figure.savefig(path, dpi=160)
 
 
@@ -445,18 +487,18 @@ def main():
     file_name = args.checkpoint.with_name(
         f"{args.checkpoint.stem}_hedge_quantities_step_{step:02d}{suffix}.png"
     )
-    save_path = REPO_ROOT / Path("diagnose_graph")
-    quantities_path = save_path / file_name
-    quantities_path.parent.mkdir(parents=True, exist_ok=True)
+    save_path = REPO_ROOT / "diagnose_graph" / args.checkpoint.name
+    save_path.mkdir(parents=True, exist_ok=True)
+    quantities_path = save_path / file_name.name
     save_plot(bands, states, holdings, step, quantities_path)
-    print(f"Saved {file_name}")
+    print(f"Saved {quantities_path.relative_to(REPO_ROOT)}")
 
     performance_path = save_path / f"{args.checkpoint.name}_hedge_performance.png"
     save_performance_plot(
         performance, performance_path, n_paths=n_paths, premium=premium,
         band_width=args.band_width, swap_band_width=args.swap_band_width,
     )
-    print(f"Saved {performance_path.name}")
+    print(f"Saved {performance_path.relative_to(REPO_ROOT)}")
 
 
 if __name__ == "__main__":
