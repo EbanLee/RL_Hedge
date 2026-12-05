@@ -1,6 +1,7 @@
 """RL과 기준 헤지 전략의 수량, 거래비용, 꼬리손실을 비교합니다."""
 
 from argparse import ArgumentParser
+from inspect import signature
 from math import isfinite
 from pathlib import Path
 from typing import NamedTuple
@@ -11,7 +12,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
-from functions.data_loader import load_market, sample_market
+from functions.data_loader import MARKET_MODES, get_market_mode, load_market, sample_market
 from functions.pnl import compute_pnl, summarize_pnl
 from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
 from hedging.rl_core import Agent, HedgeEnv, build_dataset, rollout
@@ -47,8 +48,20 @@ def predict_holdings(market, checkpoint, device, swap_notional):
         block_num = sum(
             name.startswith("net.") and name.endswith(".LN.weight") for name in weights
         )
+    action_options = {}
+    if "swap_action_scale" in weights:
+        if "swap_action_scale" not in signature(Agent).parameters:
+            raise RuntimeError(
+                "This checkpoint uses automatic swap action scaling. "
+                "Use hedging/rl_core.py with swap_action_scale support."
+            )
+        action_options = {
+            "swap_action_scale": weights["swap_action_scale"],
+            "strike": market["metadata"]["config"]["market"]["K"],
+        }
     policy = Agent(
         input_dim=input_dim, hidden_dim=hidden_dim, block_num=block_num,
+        **action_options,
     ).to(device)
     policy.load_state_dict(weights)
     policy.eval()
@@ -366,10 +379,27 @@ def save_plot(bands, states, holdings, step, path):
     figure.savefig(path, dpi=160)
 
 
+def find_checkpoint(models_dir: Path, run_folder: Path) -> Path:
+    candidates = [models_dir / run_folder / "best.pt"]
+    if len(run_folder.parts) == 1:
+        candidates.extend(
+            models_dir / mode / run_folder / "best.pt"
+            for mode in (*MARKET_MODES, "unknown")
+        )
+    matches = [path for path in candidates if path.is_file()]
+    if not matches:
+        raise FileNotFoundError(f"No best.pt found for {run_folder} under {models_dir}.")
+    if len(matches) > 1:
+        choices = ", ".join(str(path.parent.relative_to(models_dir)) for path in matches)
+        raise ValueError(f"Multiple runs match {run_folder}. Specify --checkpoint as one of: {choices}.")
+    return matches[0]
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--checkpoint", type=Path, required=True, help="Run folder under models/rl_hedge"
+        "--checkpoint", type=Path, required=True,
+        help="Run name or mode/run name under models/rl_hedge (e.g. fixed/my_run)",
     )
     parser.add_argument(
         "--test-market", type=Path, help="Override the matching test market .pt file"
@@ -410,7 +440,11 @@ def main():
     if args.cost_rates and any(not isfinite(rate) or rate < 0 for rate in args.cost_rates):
         parser.error("--cost-rates must be finite and nonnegative")
 
-    checkpoint = torch.load(f"models/rl_hedge/{args.checkpoint}/best.pt", map_location="cpu", weights_only=True)
+    try:
+        checkpoint_path = find_checkpoint(REPO_ROOT / "models" / "rl_hedge", args.checkpoint)
+    except (FileNotFoundError, ValueError) as error:
+        parser.error(str(error))
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     swap_notional = checkpoint.get("swap_notional")
     if swap_notional is None:
         config_path = REPO_ROOT / "hedging/configs/RL_hedge.yaml"
@@ -429,6 +463,7 @@ def main():
         parser.error(f"Test market not found at {test_path}. Use --test-market to specify its path.")
 
     market = sample_market(load_market(test_path, split="test"), args.paths, seed=42)
+    test_mode = get_market_mode(market, test_path)
     n_paths, n_prices = market["stock"].shape
     n_steps = n_prices - 1
     if n_paths == 0 or n_steps < 1:
@@ -467,7 +502,7 @@ def main():
         "Volatility (%)": 100 * market["variance"][:, :-1].clamp_min(0).sqrt(),
     }
 
-    print(f"Checkpoint {args.checkpoint} | {n_paths:,} test paths | {n_steps} hedge steps")
+    print(f"Checkpoint {args.checkpoint} | {test_mode} market | {n_paths:,} test paths | {n_steps} hedge steps")
     print_summary(bands, step)
     print_market_groups(states, holdings, step)
 
@@ -487,7 +522,7 @@ def main():
     file_name = args.checkpoint.with_name(
         f"{args.checkpoint.stem}_hedge_quantities_step_{step:02d}{suffix}.png"
     )
-    save_path = REPO_ROOT / "diagnose_graph" / args.checkpoint.name
+    save_path = REPO_ROOT / "diagnose_graph" / test_mode / args.checkpoint.name / test_path.stem
     save_path.mkdir(parents=True, exist_ok=True)
     quantities_path = save_path / file_name.name
     save_plot(bands, states, holdings, step, quantities_path)

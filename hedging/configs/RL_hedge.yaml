@@ -1,13 +1,13 @@
-data_dir: data/heston/fixed
-data_id: "20261201_201822_fd43b7a7"
+data_dir: data/heston/random
+data_id: "20261202_142217_de357ab2"
 
 input_dim: 6
 hidden_dim: 64
 block_num: 2
 batch_size: 2048
-epoch: 15
+epoch: 20
 ES_level: 0.95
-drop_rate: 0.1  # 현재 주석처리로 적용 X
+drop_rate: null  # null이면 dropout 안함
 lr: 0.007
 lr_scheduler:   # null이면 스케쥴러 안씀
   warmup_ratio: 0.06

@@ -1,6 +1,19 @@
 from pathlib import Path
 import torch
 
+MARKET_MODES = ("fixed", "random")
+
+
+def get_market_mode(market, data_path):
+    """Read the generation mode, falling back to the standard dataset layout."""
+    mode = market["metadata"].get("config", {}).get("heston", {}).get("mode")
+    if mode in MARKET_MODES:
+        return mode
+
+    folder = Path(data_path).parent.parent.name
+    return folder if folder in MARKET_MODES else "unknown"
+
+
 def load_market(data_path, split="train"):
     data_path = Path(data_path)
     if split not in ("train", "test"):

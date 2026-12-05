@@ -62,16 +62,17 @@ class ResBlock(nn.Module):
         self.LN = nn.LayerNorm(hidden_dim)
         self.linear = nn.Linear(hidden_dim, hidden_dim)
         self.activation_fn = nn.LeakyReLU()
-        # self.dropout = nn.Dropout(drop_rate)
+        self.dropout = nn.Dropout(drop_rate) if drop_rate is not None else None
 
     def forward(self, x):
         output = self.activation_fn(self.linear(self.LN(x)))
-        # output = self.dropout(output)
+        if self.dropout is not None:
+            output = self.dropout(output)
         return x + output
 
 
 class Agent(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=1, drop_rate=0.1):
+    def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=2, drop_rate=0.1):
         super().__init__()
 
         self.linear1 = nn.Linear(input_dim, hidden_dim)

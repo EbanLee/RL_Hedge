@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import DataLoader, random_split
 from tqdm import tqdm
 
-from functions.data_loader import load_market
+from functions.data_loader import get_market_mode, load_market
 from hedging.rl_core import Agent, HedgeEnv, build_dataset, evaluate, train
 from hedging.rl_core import ResBlock as ResBlock, rollout as rollout
 from utils.file_utils import load_yaml
@@ -44,7 +44,7 @@ def _build_loaders(train_data, test_data, config, seed, swap_notation_price):
     return train_loader, valid_loader, test_loader
 
 
-def _create_run_directory(root_dir, config, policy, env, seed):
+def _create_run_directory(root_dir, config, policy, env, seed, *, market_mode):
     # 모델 저장 폴더 이름
     run_name = (
         f"h{policy.linear1.out_features}_depth{config["block_num"]}_bs{config['batch_size']}"
@@ -52,7 +52,7 @@ def _create_run_directory(root_dir, config, policy, env, seed):
         f"_sc{env.stock_cost_rate}_swc{env.swap_cost_rate}"
         f"_{config['data_id']}_{uuid4().hex[:8]}"
     )
-    run_dir = os.path.join(root_dir, "models", "rl_hedge", run_name)
+    run_dir = os.path.join(root_dir, "models", "rl_hedge", market_mode, run_name)
     os.makedirs(run_dir)
     return run_dir
 
@@ -218,11 +218,18 @@ def _fit_model(
     for epo in tqdm(range(1, epoch + 1), desc="Progress"):
         tqdm.write(f"Epoch: {epo}\n")
         saved_during_epoch = False
+        start_lr = optimizer.param_groups[0]["lr"]
+
         train_loss = train(
             env, policy, train_loader, optimizer, device, es_level,
+            scheduler=scheduler,
             update_offset=(epo - 1) * updates_per_epoch,
             on_log_step=record_validation_update,
         )
+
+        next_lr = optimizer.param_groups[0]["lr"]
+        if scheduler is not None:
+            tqdm.write(f"LR | Epoch {epo} | {start_lr:.3e} -> {next_lr:.3e}\n")
 
         # eval
         # 기존 비교군의 기본값과 동일하게 학습 데이터의 평균 지급액을 사용
@@ -266,13 +273,6 @@ def _fit_model(
             )
             break
 
-        if scheduler is not None and epo < epoch:
-            previous_lr = optimizer.param_groups[0]["lr"]
-            scheduler.step()
-            current_lr = optimizer.param_groups[0]["lr"]
-            if current_lr < previous_lr:
-                tqdm.write(f"LR reduced | Epoch {epo} | {previous_lr:g} -> {current_lr:g}")
-
     return best_path
 
 
@@ -312,9 +312,8 @@ def main() -> None:
     config_path = os.path.join(root_dir, "hedging/configs/RL_hedge.yaml")
     config = load_yaml(config_path)
     data_id = config["data_id"]
-    train_data: dict = load_market(
-        os.path.join(config["data_dir"], f"train/market_{data_id}.pt")
-    )
+    train_path = os.path.join(config["data_dir"], f"train/market_{data_id}.pt")
+    train_data: dict = load_market(train_path)
     test_data: dict = load_market(
         os.path.join(config["data_dir"], f"test/market_{data_id}.pt"), split="test"
     )
@@ -353,7 +352,10 @@ def main() -> None:
     )
     policy.to(device)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=config["lr"])
-    run_dir = _create_run_directory(root_dir, config, policy, env, seed)
+    run_dir = _create_run_directory(
+        root_dir, config, policy, env, seed,
+        market_mode=get_market_mode(train_data, train_path),
+    )
 
     best_path = _fit_model(
         env, policy, optimizer, train_loader, valid_loader, device,

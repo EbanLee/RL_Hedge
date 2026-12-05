@@ -6,8 +6,8 @@ from torch.utils.data import TensorDataset, DataLoader
 from functions.data_loader import load_market
 
 ROOT_DIR = os.path.dirname(__file__)
-DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "fixed")
-RUN_ID = "20261204_103901_0d4f1ebf"
+DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "random")
+RUN_ID = "20261202_142217_de357ab2"
 
 train_path = (
     os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")
