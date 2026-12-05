@@ -71,7 +71,7 @@ class ResBlock(nn.Module):
 
 
 class Agent(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=1, drop_rate=0.2):
+    def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=1, drop_rate=0.1):
         super().__init__()
 
         self.linear1 = nn.Linear(input_dim, hidden_dim)
@@ -100,7 +100,7 @@ class Agent(nn.Module):
         return output  # [B, 2]
 
 
-def build_dataset(market: dict) -> TensorDataset:
+def build_dataset(market: dict, swap_notional: float = 1) -> TensorDataset:
     """
     market data를 받아서 한 경로에 대한
     (행사가 대비 현재가격 비율, 표준편차, swap가격, 잔여기간)과
@@ -114,7 +114,7 @@ def build_dataset(market: dict) -> TensorDataset:
     """
 
     stock = market["stock"].float()
-    swap = market["variance_swap"].float() * 200
+    swap = market["variance_swap"].float() * swap_notional
     strike = market["metadata"]["config"]["market"]["K"]
 
     spot = stock[:, :-1]
@@ -156,6 +156,7 @@ def train(
     device,
     es_level: float,
     *,
+    scheduler=None,
     update_offset: int = 0,
     on_log_step: Callable[[int, float], None] | None = None
 ) -> float:
@@ -163,7 +164,7 @@ def train(
     tail_fraction = round(1.0 - es_level, 12)
     batch_losses = []
 
-    for batch_index, batch in enumerate(loader):
+    for batch_index, batch in enumerate(loader, start=1):
         batch = [tensor.to(device) for tensor in batch]
         optimizer.zero_grad()
 
@@ -176,9 +177,14 @@ def train(
 
         loss.backward()
         optimizer.step()
+        loss.backward()
+        optimizer.step()
+
+        if scheduler is not None:
+            scheduler.step()
 
         update = update_offset + batch_index
-        if update % 300 == 0:
+        if update % 200 == 0:
             batch_es = loss.item()
             tqdm.write(
                 f"step {update:,}:\n Train |\n"

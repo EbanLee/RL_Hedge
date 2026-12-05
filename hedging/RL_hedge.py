@@ -18,15 +18,18 @@ def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
         for name, value in scores.items()
     )
 
-def _build_loaders(train_data, test_data, config, seed):
-    full_train_dataset = build_dataset(train_data)
+def _build_loaders(train_data, test_data, config, seed, swap_notation_price):
+    """
+    데이터셋 3가지 (train, eval, test) 받기
+    """
+    full_train_dataset = build_dataset(train_data, swap_notional=swap_notation_price)
     val_size = max(1, min(10_000, len(full_train_dataset) // 10))
     train_dataset, valid_dataset = random_split(
         full_train_dataset,
         [len(full_train_dataset) - val_size, val_size],
         generator=torch.Generator().manual_seed(42),
     )
-    test_dataset = build_dataset(test_data)
+    test_dataset = build_dataset(test_data, swap_notional=swap_notation_price)
 
     torch.manual_seed(seed)
     train_loader = DataLoader(
@@ -44,10 +47,10 @@ def _build_loaders(train_data, test_data, config, seed):
 def _create_run_directory(root_dir, config, policy, env, seed):
     # 모델 저장 폴더 이름
     run_name = (
-        f"Res_swap200_h{policy.linear1.out_features}_depth{config["block_num"]}_bs{config['batch_size']}_{config['data_id']}"
-        f"_lr{config['lr']}_es{config['ES_level'] * 100:g}_ep{config['epoch']}_seed{seed}"
+        f"h{policy.linear1.out_features}_depth{config["block_num"]}_bs{config['batch_size']}"
+        f"_lr{config['lr']}{"_scheduler" if config["lr_scheduler"] else ""}_es{config['ES_level'] * 100:g}_ep{config['epoch']}_seed{seed}"
         f"_sc{env.stock_cost_rate}_swc{env.swap_cost_rate}"
-        f"_{uuid4().hex[:8]}"
+        f"_{config['data_id']}_{uuid4().hex[:8]}"
     )
     run_dir = os.path.join(root_dir, "models", "rl_hedge", run_name)
     os.makedirs(run_dir)
@@ -59,12 +62,12 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
     temp_path = os.path.join(run_dir, "best.tmp")   # 가장 좋은 모델 임시 파일 저장
     best_checkpoint_es = float("inf")
 
-    def save_best_if_improved(scores, *, epoch_number, update):
+    def save_best_if_improved(scores, *, epoch_number, update) -> bool:
         nonlocal best_checkpoint_es
 
         valid_es = scores[es_key]
         if not math.isfinite(valid_es) or valid_es >= best_checkpoint_es:
-            return
+            return False
 
         torch.save(
             {
@@ -81,6 +84,7 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
                 "swap_cost_rate": env.swap_cost_rate,
                 "premium": premium,
                 "train_config": {**config, "seed": seed},
+                "swap_notional": config["market"]["swap_notation_price"],
             },
             temp_path,
         )
@@ -91,6 +95,7 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
             f"Saved best | Epoch {epoch_number} | step {update:,} | "
             f"{es_key}={valid_es:.6f}"
         )
+        return True
 
     return best_path, save_best_if_improved
 
@@ -121,6 +126,27 @@ def _fit_model(
     es_level = config["ES_level"]
     es_key = f"Loss ES{es_level * 100:g}"
     patience = config.get("early_stop_patience")
+    scheduler_config = config.get("lr_scheduler")
+    scheduler = None
+
+    if scheduler_config is not None:
+        total_steps = epoch * len(train_loader)
+        warmup_steps = max(1, int(total_steps * scheduler_config["warmup_ratio"]))
+
+        warmup = torch.optim.lr_scheduler.LinearLR(
+            optimizer,
+            start_factor=scheduler_config["start_factor"],
+            total_iters=warmup_steps,
+        )
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, total_steps - warmup_steps),
+            eta_min=scheduler_config["min_lr"],
+        )
+        scheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer, [warmup, cosine], milestones=[warmup_steps],
+        )
+
     best_path, save_best_if_improved = _make_checkpoint_saver(
         run_dir, config, policy, env, premium=premium, seed=seed, es_key=es_key,
     )
@@ -149,6 +175,7 @@ def _fit_model(
         })
 
     def record_validation_update(update, batch_es):
+        nonlocal saved_during_epoch
         row = {
             "update": update,
             "train_batch_es_over_s0": batch_es,
@@ -164,11 +191,12 @@ def _fit_model(
         )
         row["validation_es"] = scores[es_key]
         record_diagnostics(update, holdings, hedge_effect)
-        save_best_if_improved(
+        if save_best_if_improved(
             scores,
             epoch_number=(update - 1) // updates_per_epoch + 1,
             update=update,
-        )
+        ):
+            saved_during_epoch = True
         tqdm.write(
             f"Valid | step {update:,}\n"
             f"{format_scores(scores, initial_stock_price)}\n"
@@ -188,6 +216,8 @@ def _fit_model(
 
     # train 루프
     for epo in tqdm(range(1, epoch + 1), desc="Progress"):
+        tqdm.write(f"Epoch: {epo}\n")
+        saved_during_epoch = False
         train_loss = train(
             env, policy, train_loader, optimizer, device, es_level,
             update_offset=(epo - 1) * updates_per_epoch,
@@ -205,15 +235,15 @@ def _fit_model(
         )
 
         last_update = epo * updates_per_epoch
-        save_best_if_improved(val_scores, epoch_number=epo, update=last_update)
+        saved_at_epoch_end = save_best_if_improved(
+            val_scores, epoch_number=epo, update=last_update,
+        )
+        stale_epochs = 0 if saved_during_epoch or saved_at_epoch_end else stale_epochs + 1
 
         valid_es = val_scores[es_key]
         if valid_es < best_valid_es:
             best_valid_es = valid_es
             best_epoch = epo
-            stale_epochs = 0
-        else:
-            stale_epochs += 1
 
         holdings = torch.cat(valid_holdings)
         history.append(epoch_metrics(
@@ -230,8 +260,18 @@ def _fit_model(
         save_step_holdings(run_dir, step_history)
 
         if patience is not None and stale_epochs >= patience:
-            tqdm.write(f"!!! Early stop at epoch {epo} !!!\n")
+            tqdm.write(
+                f"!!! Early stop at epoch {epo} !!! "
+                f"No new best checkpoint for {stale_epochs} epochs"
+            )
             break
+
+        if scheduler is not None and epo < epoch:
+            previous_lr = optimizer.param_groups[0]["lr"]
+            scheduler.step(valid_es)
+            current_lr = optimizer.param_groups[0]["lr"]
+            if current_lr < previous_lr:
+                tqdm.write(f"LR reduced | Epoch {epo} | {previous_lr:g} -> {current_lr:g}")
 
     return best_path
 
@@ -245,7 +285,10 @@ def _test_saved_policy(
     # 가장 좋은 모델 Load
     checkpoint = torch.load(best_path, map_location=device, weights_only=True)
     policy.load_state_dict(checkpoint["policy_state_dict"])
-    print(f"Best checkpoint: {best_path} | epoch {checkpoint['epoch']}")
+    print(
+        f"Best checkpoint: {best_path} | epoch {checkpoint['epoch']} "
+        f"| step {checkpoint['update']:,}"
+    )
 
     scores, test_holdings, test_hedge_effect = _evaluate_with_holdings(
         env, policy, test_loader, device, premium, es_level,
@@ -291,13 +334,15 @@ def main() -> None:
     market_config = config.get("market", config)
     stock_cost_rate = market_config.get("stock_cost_rate")
     swap_cost_rate = market_config.get("swap_cost_rate")
+    swap_notation_price = market_config.get("swap_notation_price")
+
     if swap_cost_rate is None:
         swap_cost_rate = stock_cost_rate
 
     premium = train_data["payoff"].mean().item()
     initial_stock_price = train_data["stock"][0, 0].item()
     seed = config.get("seed", 1997)
-    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, seed)
+    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, seed, swap_notation_price)
 
     env = HedgeEnv(stock_cost_rate=stock_cost_rate, swap_cost_rate=swap_cost_rate)
     policy = Agent(

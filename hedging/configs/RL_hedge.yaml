@@ -3,12 +3,16 @@ data_id: "20261201_201822_fd43b7a7"
 
 input_dim: 6
 hidden_dim: 64
-block_num: 1
+block_num: 2
 batch_size: 2048
 epoch: 15
-lr: 0.004
 ES_level: 0.95
-drop_rate: 0.2
+drop_rate: 0.1  # 현재 주석처리로 적용 X
+lr: 1.0e-3
+lr_scheduler:   # null이면 스케쥴러 안씀
+  warmup_ratio: 0.05
+  start_factor: 0.1
+  min_lr: 1.0e-5
 
 eval_batch_size: 5000
 

@@ -18,15 +18,23 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @torch.inference_mode()
-def predict_holdings(market, checkpoint, device):
+def predict_holdings(market, checkpoint, device, swap_notional):
     weights = checkpoint["policy_state_dict"]
     hidden_dim, input_dim = weights["linear1.weight"].shape
-    policy = Agent(input_dim=input_dim, hidden_dim=hidden_dim).to(device)
+    block_num = checkpoint.get("train_config", {}).get("block_num")
+    if block_num is None:
+        # Older checkpoints may omit the depth. Each ResBlock has one LayerNorm.
+        block_num = sum(
+            name.startswith("net.") and name.endswith(".LN.weight") for name in weights
+        )
+    policy = Agent(
+        input_dim=input_dim, hidden_dim=hidden_dim, block_num=block_num,
+    ).to(device)
     policy.load_state_dict(weights)
     policy.eval()
 
     env = HedgeEnv(checkpoint["stock_cost_rate"], checkpoint["swap_cost_rate"])
-    batch = [tensor.to(device) for tensor in build_dataset(market).tensors]
+    batch = [tensor.to(device) for tensor in build_dataset(market, swap_notional).tensors]
     holdings = []
 
     def record_action(features, previous_holdings):
@@ -181,8 +189,8 @@ def main():
         "--test-market", type=Path, help="Override the matching test market .pt file"
     )
     parser.add_argument(
-        "--paths", type=int, default=5000,
-        help="Number of test paths to sample (default: 5000)",
+        "--paths", type=int, default=3000,
+        help="Number of test paths to sample (default: 3000)",
     )
     parser.add_argument(
         "--step", type=int, help="Snapshot step, starting at zero (default: middle step)"
@@ -198,6 +206,12 @@ def main():
         parser.error("--workers must be positive")
 
     checkpoint = torch.load(f"models/rl_hedge/{args.checkpoint}/best.pt", map_location="cpu", weights_only=True)
+    swap_notional = checkpoint.get("swap_notional")
+    if swap_notional is None:
+        config_path = REPO_ROOT / "hedging/configs/RL_hedge.yaml"
+        config = load_yaml(config_path)
+        swap_notional = config["market"]["swap_notation_price"]
+
     test_path = args.test_market
     if test_path is None:
         train_config = checkpoint.get("train_config", {})
@@ -219,11 +233,13 @@ def main():
         parser.error(f"--step must be between 0 and {n_steps - 1}")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    positions = predict_holdings(market, checkpoint, device).cpu()
+    positions = predict_holdings(
+        market, checkpoint, device, swap_notional=swap_notional,
+    ).cpu()
     holdings = {
         "RL stock": positions[..., 0],
         "BS delta": bs_positions(market),
-        "RL swap": positions[..., 1],
+        "RL swap": positions[..., 1] * swap_notional,
     }
     if args.with_heston:
         from hedging.heston_hedge import heston_holdings
@@ -253,11 +269,12 @@ def main():
         print_performance(market, holdings, checkpoint)
 
     suffix = "_with_heston" if args.with_heston else ""
-    output = args.checkpoint.with_name(
+    file_name = args.checkpoint.with_name(
         f"{args.checkpoint.stem}_hedge_quantities_step_{step:02d}{suffix}.png"
     )
-    save_plot(bands, states, holdings, step, output)
-    print(f"Saved {output}")
+    save_path = REPO_ROOT / Path("diagnose_graph")
+    save_plot(bands, states, holdings, step, save_path / file_name)
+    print(f"Saved {file_name}")
 
 
 if __name__ == "__main__":
