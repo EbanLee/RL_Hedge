@@ -10,6 +10,15 @@ from tqdm import tqdm
 from functions.pnl import expected_shortfall
 
 
+OBJECTIVE_LOSS_KEY = "Objective loss"
+
+
+def _objective_loss(es, mean_loss, mean_loss_weight):
+    if not 0.0 <= mean_loss_weight <= 1.0:
+        raise ValueError("mean_loss_weight must be between 0 and 1")
+    return (1.0 - mean_loss_weight) * es + mean_loss_weight * mean_loss
+
+
 class HedgeEnv:
     """
     필요한 변수들(주가, 누적분산 등)과 연산 수행하는 Environment
@@ -163,8 +172,9 @@ def train(
     update_offset: int = 0,
     on_log_step: Callable[[int, float], None] | None = None
 ) -> float:
+    """Train for one epoch and report the objective loss used for each update."""
     policy.train()
-    batch_es_values = []
+    batch_losses = []
 
     for batch_index, batch in enumerate(loader, start=1):
         batch = [tensor.to(device) for tensor in batch]
@@ -176,11 +186,8 @@ def train(
 
         # Mean Loss와 ES Loss의 비율 지정 (mean_loss_weight=0 이면 ES만 사용)
         batch_es = expected_shortfall(path_losses, es_level)
-        loss = (
-            (1.0 - mean_loss_weight) * batch_es
-            + mean_loss_weight * path_losses.mean()
-        )
-        batch_es_values.append(batch_es.detach())
+        loss = _objective_loss(batch_es, path_losses.mean(), mean_loss_weight)
+        batch_losses.append(loss.detach())
 
         loss.backward()
         optimizer.step()
@@ -191,15 +198,16 @@ def train(
         update = update_offset + batch_index
         if update % 200 == 0:
             batch_es_value = batch_es.item()
+            batch_loss_value = loss.item()
             tqdm.write(
                 f"step {update:,}:\n Train |\n"
                 f"ES{es_level * 100:g} = {batch_es_value:.4%}|\t"
-                f"TrainLoss (ratio per S0) = {loss.item():.4%} | Cost = {costs.mean().item():.4f}"
+                f"TrainLoss (ratio per S0) = {batch_loss_value:.4%} | Cost = {costs.mean().item():.4f}"
             )
             if on_log_step is not None:
-                on_log_step(update, batch_es_value)
+                on_log_step(update, batch_loss_value)
 
-    return torch.stack(batch_es_values).mean().item()
+    return torch.stack(batch_losses).mean().item()
 
 
 def _pnl_with_hedges_removed(actions, prices, unit_cost, full_pnl, no_hedge_pnl):
@@ -222,12 +230,13 @@ def evaluate(
     premium: float,
     es_level: float,
     *,
+    mean_loss_weight: float = 0.0,
     holding_batches: list[torch.Tensor] | None = None,
     hedge_effect: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """
-    전체 평가 경로에서 프리미엄을 포함한 만기 순손익의 평균과 표준편차, 손실 ES, 경로당 평균 거래비용을 반환합니다.
-    hedge_effect를 전달하면 같은 경로에서 각 헤지를 제외했을 때의 손실 ES를 기록합니다.
+    전체 평가 경로에서 프리미엄을 포함한 만기 순손익과 평균 거래비용을 집계합니다.
+    hedge_effect를 전달하면 각 헤지를 제외했을 때의 ES와 목적함수 손실을 기록합니다.
     """
 
     was_training = policy.training
@@ -272,12 +281,19 @@ def evaluate(
     net_pnl = torch.cat(pnl_batches)
     total_costs = torch.cat(cost_batches)
 
-    loss_es = expected_shortfall(-net_pnl, es_level).item()
+    mean_pnl = net_pnl.mean()
+    es = expected_shortfall(-net_pnl, es_level)
+    loss_es = es.item()
+    objective_loss = _objective_loss(es, -mean_pnl, mean_loss_weight).item()
 
     if hedge_effect is not None:
         alternative_losses = -torch.cat(pnl_with_hedges_removed)
         alternative_es = expected_shortfall(alternative_losses, es_level)
         without_stock, without_swap, without_both = alternative_es.tolist()
+        alternative_loss = _objective_loss(
+            alternative_es, alternative_losses.mean(dim=0), mean_loss_weight,
+        )
+        loss_without_stock, loss_without_swap, loss_without_both = alternative_loss.tolist()
         hedge_effect.update(
             es_with_both=loss_es,
             es_without_stock=without_stock,
@@ -286,10 +302,17 @@ def evaluate(
             stock_es_reduction=without_stock - loss_es,
             swap_es_reduction=without_swap - loss_es,
             combined_es_reduction=without_both - loss_es,
+            loss_with_both=objective_loss,
+            loss_without_stock=loss_without_stock,
+            loss_without_swap=loss_without_swap,
+            loss_without_both=loss_without_both,
+            stock_loss_reduction=loss_without_stock - objective_loss,
+            swap_loss_reduction=loss_without_swap - objective_loss,
         )
 
     return {
-        "Mean P&L": net_pnl.mean().item(),
+        OBJECTIVE_LOSS_KEY: objective_loss,
+        "Mean P&L": mean_pnl.item(),
         "P&L std": net_pnl.std(unbiased=False).item(),
         f"Loss ES{es_level * 100:g}": loss_es,
         "Mean cost": total_costs.mean().item(),

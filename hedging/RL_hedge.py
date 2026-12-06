@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader, random_split
 from tqdm import tqdm
 
 from functions.data_loader import get_market_mode, load_market, market_premium
-from hedging.rl_core import Agent, HedgeEnv, build_dataset, evaluate, train
+from hedging.rl_core import OBJECTIVE_LOSS_KEY, Agent, HedgeEnv, build_dataset, evaluate, train
 from hedging.rl_core import ResBlock as ResBlock, rollout as rollout
 from utils.file_utils import load_yaml
 
@@ -58,11 +58,11 @@ def _create_run_directory(root_dir, config, policy, env, seed, *, market_mode):
 def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_key):
     best_path = os.path.join(run_dir, "best.pt")    # 가장 좋은 모델 저장
     temp_path = os.path.join(run_dir, "best.tmp")   # 가장 좋은 모델 임시 파일 저장
-    best_checkpoint = {"valid_es": float("inf"), "epoch": None, "update": None}
+    best_checkpoint = {"valid_loss": float("inf"), "epoch": None, "update": None}
 
     def save_best_if_improved(scores, *, epoch_number, update) -> bool:
-        valid_es = scores[es_key]
-        if not math.isfinite(valid_es) or valid_es >= best_checkpoint["valid_es"]:
+        valid_loss = scores[OBJECTIVE_LOSS_KEY]
+        if not math.isfinite(valid_loss) or valid_loss >= best_checkpoint["valid_loss"]:
             return False
 
         torch.save(
@@ -72,7 +72,8 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
                 "hidden_dim": policy.linear1.out_features,
                 "epoch": epoch_number,
                 "update": update,
-                "valid_es": valid_es,
+                "valid_loss": valid_loss,
+                "valid_es": scores[es_key],
                 "valid_scores": scores,
                 "data_id": config["data_id"],
                 "es_level": config["ES_level"],
@@ -85,23 +86,25 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
             temp_path,
         )
         os.replace(temp_path, best_path)
-        best_checkpoint.update(valid_es=valid_es, epoch=epoch_number, update=update)
+        best_checkpoint.update(valid_loss=valid_loss, epoch=epoch_number, update=update)
 
         tqdm.write(
             f"Saved best | Epoch {epoch_number} | step {update:,} | "
-            f"{es_key}={valid_es:.6f}"
+            f"{OBJECTIVE_LOSS_KEY}={valid_loss:.6f}"
         )
         return True
 
     return best_path, save_best_if_improved, best_checkpoint
 
 
-def _evaluate_with_holdings(env, policy, loader, device, premium, es_level):
+def _evaluate_with_holdings(
+    env, policy, loader, device, premium, es_level, *, mean_loss_weight,
+):
     holdings = []
     hedge_effect = {}
     scores = evaluate(
         env, policy, loader, device, premium, es_level,
-        holding_batches=holdings, hedge_effect=hedge_effect,
+        mean_loss_weight=mean_loss_weight, holding_batches=holdings, hedge_effect=hedge_effect,
     )
     return scores, holdings, hedge_effect
 
@@ -121,6 +124,7 @@ def _fit_model(
     epoch = config["epoch"]
     es_level = config["ES_level"]
     es_key = f"Loss ES{es_level * 100:g}"
+    mean_loss_weight = float(config.get("mean_loss_weight", 0.0))
     swap_notional = config["market"]["swap_notation_price"]
     patience = config.get("early_stop_patience")
     scheduler_config = config.get("lr_scheduler")
@@ -163,6 +167,7 @@ def _fit_model(
             update_history=validation_updates,
             diagnostic_history=diagnostic_history,
             render_plot=render_plot,
+            mean_loss_weight=mean_loss_weight,
         )
 
     def record_diagnostics(update, holding_batches, hedge_effect):
@@ -173,11 +178,12 @@ def _fit_model(
             ),
         })
 
-    def record_validation_update(update, batch_es):
+    def record_validation_update(update, batch_loss):
         nonlocal saved_during_epoch
         row = {
             "update": update,
-            "train_batch_es_over_s0": batch_es,
+            "train_batch_loss_over_s0": batch_loss,
+            "validation_loss": None,
             "validation_es": None,
         }
         validation_updates.append(row)
@@ -187,7 +193,9 @@ def _fit_model(
 
         scores, holdings, hedge_effect = _evaluate_with_holdings(
             env, policy, valid_loader, device, premium, es_level,
+            mean_loss_weight=mean_loss_weight,
         )
+        row["validation_loss"] = scores[OBJECTIVE_LOSS_KEY]
         row["validation_es"] = scores[es_key]
         record_diagnostics(update, holdings, hedge_effect)
         if save_best_if_improved(
@@ -209,6 +217,7 @@ def _fit_model(
     with torch.random.fork_rng(devices=[]):
         _, initial_holdings, initial_hedge_effect = _evaluate_with_holdings(
             env, policy, valid_loader, device, premium, es_level,
+            mean_loss_weight=mean_loss_weight,
         )
     record_diagnostics(0, initial_holdings, initial_hedge_effect)
     save_current_report()
@@ -221,7 +230,7 @@ def _fit_model(
 
         train_loss = train(
             env, policy, train_loader, optimizer, device, es_level,
-            mean_loss_weight=float(config.get("mean_loss_weight", 0.0)),
+            mean_loss_weight=mean_loss_weight,
             scheduler=scheduler,
             update_offset=(epo - 1) * updates_per_epoch,
             on_log_step=record_validation_update,
@@ -235,6 +244,7 @@ def _fit_model(
         # 기존 비교군의 기본값과 동일하게 학습 데이터의 평균 지급액을 사용
         val_scores, valid_holdings, valid_hedge_effect = _evaluate_with_holdings(
             env, policy, valid_loader, device, premium, es_level,
+            mean_loss_weight=mean_loss_weight,
         )
         tqdm.write(
             f"\nValid Result (include premium) | Epoch {epo}/{epoch}\n"
@@ -256,6 +266,7 @@ def _fit_model(
         history[-1]["update"] = last_update
 
         if validation_updates and validation_updates[-1]["update"] == last_update:
+            validation_updates[-1]["validation_loss"] = val_scores[OBJECTIVE_LOSS_KEY]
             validation_updates[-1]["validation_es"] = val_scores[es_key]
             diagnostic_history.append(history[-1])
 
@@ -280,6 +291,7 @@ def _test_saved_policy(
 
     # 가장 좋은 모델 Load
     checkpoint = torch.load(best_path, map_location=device, weights_only=True)
+    mean_loss_weight = float(checkpoint.get("train_config", {}).get("mean_loss_weight", 0.0))
     policy.load_state_dict(checkpoint["policy_state_dict"])
     print(
         f"Best checkpoint: {best_path} | epoch {checkpoint['epoch']} "
@@ -288,10 +300,12 @@ def _test_saved_policy(
 
     scores, test_holdings, test_hedge_effect = _evaluate_with_holdings(
         env, policy, test_loader, device, premium, es_level,
+        mean_loss_weight=mean_loss_weight,
     )
     es_key = f"Loss ES{es_level * 100:g}"
     save_test_holdings(
         run_dir, torch.cat(test_holdings), checkpoint["epoch"], es_key, scores[es_key],
+        objective_loss=scores[OBJECTIVE_LOSS_KEY],
         hedge_effect={**test_hedge_effect, "paths": len(test_loader.dataset)},
         swap_notional=checkpoint.get("swap_notional", 1.0),
     )

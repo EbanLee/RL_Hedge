@@ -8,6 +8,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
+from hedging.rl_core import OBJECTIVE_LOSS_KEY
+
 
 ASSETS = ("stock", "swap")
 ASSET_COLORS = {"stock": "#176b91", "swap": "#a15329"}
@@ -37,7 +39,7 @@ def validation_diagnostics(holdings, hedge_effect, *, swap_notional=1.0):
     return {
         **{
             f"validation_{name}": value for name, value in hedge_effect.items()
-            if name != "es_with_both"
+            if name not in ("es_with_both", "loss_with_both")
         },
         "validation_holding_paths": holdings.shape[0],
         **_holding_columns(_quantiles(holdings.flatten(0, 1)), swap_notional),
@@ -50,7 +52,8 @@ def epoch_metrics(
     """Summarize holdings across the sampled validation paths and hedge steps."""
     return {
         "epoch": epoch,
-        "train_mean_batch_es_over_s0": train_loss,
+        "train_mean_batch_loss_over_s0": train_loss,
+        "validation_loss": validation.get(OBJECTIVE_LOSS_KEY, validation[es_key]),
         "validation_es": validation[es_key],
         "validation_mean_pnl": validation["Mean P&L"],
         "validation_pnl_std": validation["P&L std"],
@@ -105,7 +108,7 @@ def _plot_holdings(axis, x, rows, asset):
 def save_training_report(
     run_dir, history, es_level, best_epoch, *,
     initial_stock_price, update_history=None, diagnostic_history=None,
-    render_plot=True, best_update=None,
+    render_plot=True, best_update=None, mean_loss_weight=0.0,
 ):
     run_dir = Path(run_dir)
     if render_plot and history:
@@ -118,7 +121,8 @@ def save_training_report(
     by_update = update_history is not None
     loss_rows = update_history if by_update else history
     x_key = "update" if by_update else "epoch"
-    train_key = "train_batch_es_over_s0" if by_update else "train_mean_batch_es_over_s0"
+    train_key = "train_batch_loss_over_s0" if by_update else "train_mean_batch_loss_over_s0"
+    legacy_train_key = "train_batch_es_over_s0" if by_update else "train_mean_batch_es_over_s0"
     loss_x = [row[x_key] for row in loss_rows]
     diagnostic_rows = history if diagnostic_history is None else diagnostic_history
     diagnostic_key = "epoch" if diagnostic_history is None else "update"
@@ -137,24 +141,29 @@ def save_training_report(
     figure.suptitle("Training and validation")
 
     train_axis.plot(
-        loss_x, [100 * row[train_key] for row in loss_rows],
+        loss_x, [100 * row.get(train_key, row.get(legacy_train_key)) for row in loss_rows],
         color="#176b91", marker=".", linewidth=1,
     )
     train_label = "Batch" if by_update else "Mean batch"
     train_axis.set(
         title="Train loss before premium",
-        ylabel=f"{train_label} {es_label} (% of initial stock price)",
+        ylabel=f"{train_label} loss (% of initial stock price)",
     )
     valid_axis.plot(
-        loss_x, [row["validation_es"] for row in loss_rows],
-        color="#126862", marker=".", linewidth=1,
+        loss_x, [row.get("validation_loss", row["validation_es"]) for row in loss_rows],
+        color="#126862", marker=".", linewidth=1, label=OBJECTIVE_LOSS_KEY,
     )
-    valid_axis.set(title=f"Validation {es_label} with premium", ylabel="Currency per option")
+    valid_axis.set(title="Validation loss with premium", ylabel="Currency per option")
+    if mean_loss_weight:
+        valid_axis.plot(
+            loss_x, [row["validation_es"] for row in loss_rows],
+            color="#777777", linestyle=":", linewidth=1, label=es_label,
+        )
 
     if by_update and history:
         valid_axis.scatter(
             [row["update"] for row in history],
-            [row["validation_es"] for row in history],
+            [row.get("validation_loss", row["validation_es"]) for row in history],
             marker="s", s=18, color="#a15329", zorder=3, label="Epoch end",
         )
     percent_per_currency_unit = 100 / initial_stock_price
@@ -165,16 +174,22 @@ def save_training_report(
             lambda percent: percent / percent_per_currency_unit,
         ),
     )
-    valid_percent_axis.set_ylabel(f"{es_label} (% of initial stock price)")
+    valid_percent_axis.set_ylabel("Loss (% of initial stock price)")
     valid_percent_axis.yaxis.set_major_formatter(PercentFormatter(xmax=100))
     for asset, quantity_axis in zip(ASSETS, holdings_axes):
         _plot_holdings(quantity_axis, diagnostic_x, diagnostic_rows, asset)
         quantity_axis.set_title(f"Validation {asset} holdings across paths and steps")
 
-    stock_reduction = [row["validation_stock_es_reduction"] for row in diagnostic_rows]
-    swap_reduction = [row["validation_swap_es_reduction"] for row in diagnostic_rows]
+    stock_reduction = [
+        row.get("validation_stock_loss_reduction", row["validation_stock_es_reduction"])
+        for row in diagnostic_rows
+    ]
+    swap_reduction = [
+        row.get("validation_swap_loss_reduction", row["validation_swap_es_reduction"])
+        for row in diagnostic_rows
+    ]
     effect_axis.axhline(0, color="#777777", linestyle=":", linewidth=1)
-    effect_axis.set_ylabel(f"{es_label} reduction per option")
+    effect_axis.set_ylabel("Objective loss reduction per option")
     effect_axis.plot(diagnostic_x, stock_reduction, color=ASSET_COLORS["stock"],
                      marker="o", markersize=3, label="Stock")
     effect_axis.plot(diagnostic_x, swap_reduction, color=ASSET_COLORS["swap"],
@@ -208,7 +223,7 @@ def save_training_report(
                     x, color="#616161", linestyle="--", linewidth=1,
                     label=label,
                 )
-    if best_epoch is not None or (by_update and history):
+    if best_epoch is not None or (by_update and history) or mean_loss_weight:
         valid_axis.legend(frameon=False)
 
     _save_figure(figure, run_dir / "training.png")
@@ -247,19 +262,23 @@ def save_step_holdings(run_dir, step_history):
 
 def _plot_test_effect(axis, es_key, hedge_effect):
     axis.set_axis_off()
-    axis.set_title(f"Maturity loss on {hedge_effect['paths']:,} test paths")
+    axis.set_title(f"Maturity loss per option on {hedge_effect['paths']:,} test paths")
     rows = (
-        ("Stock + swap", hedge_effect["es_with_both"], 0.0),
-        ("Swap only (stock removed)", hedge_effect["es_without_stock"],
-         hedge_effect["stock_es_reduction"]),
-        ("Stock only (swap removed)", hedge_effect["es_without_swap"],
-         hedge_effect["swap_es_reduction"]),
-        ("No hedge", hedge_effect["es_without_both"], hedge_effect["combined_es_reduction"]),
+        ("Stock + swap", "with_both"),
+        ("Swap only (stock removed)", "without_stock"),
+        ("Stock only (swap removed)", "without_swap"),
+        ("No hedge", "without_both"),
     )
+    full_loss = hedge_effect.get("loss_with_both", hedge_effect["es_with_both"])
+    cells = []
+    for label, key in rows:
+        es = hedge_effect[f"es_{key}"]
+        loss = hedge_effect.get(f"loss_{key}", es)
+        cells.append([label, f"{loss:.6f}", f"{es:.6f}", f"{loss - full_loss:+.6f}"])
     table = axis.table(
-        cellText=[[label, f"{es:.6f}", f"{change:+.6f}"] for label, es, change in rows],
-        colLabels=("Holdings used", f"{es_key} per option", "ES change vs both"),
-        colWidths=(0.44, 0.28, 0.28),
+        cellText=cells,
+        colLabels=("Holdings used", OBJECTIVE_LOSS_KEY, es_key, "Objective change"),
+        colWidths=(0.40, 0.20, 0.18, 0.22),
         bbox=(0.07, 0.02, 0.86, 0.9),
     )
     table.auto_set_font_size(False)
@@ -273,7 +292,8 @@ def _plot_test_effect(axis, es_key, hedge_effect):
 
 
 def save_test_holdings(
-    run_dir, holdings, epoch, es_key, test_es, *, hedge_effect=None, swap_notional=1.0,
+    run_dir, holdings, epoch, es_key, test_es, *,
+    objective_loss=None, hedge_effect=None, swap_notional=1.0,
 ):
     """Plot the best checkpoint's holdings across sampled test paths by step."""
     run_dir = Path(run_dir)
@@ -285,10 +305,13 @@ def save_test_holdings(
     FigureCanvasAgg(figure)
     grid = figure.add_gridspec(rows_in_figure, 2,
                                height_ratios=(1.4, 1) if rows_in_figure == 2 else None)
-    figure.suptitle(
+    title = (
         f"Best epoch {epoch} | {len(holdings):,} test paths sampled"
         f" | Full test {es_key} {test_es:.4f}"
     )
+    if objective_loss is not None:
+        title += f" | {OBJECTIVE_LOSS_KEY} {objective_loss:.4f}"
+    figure.suptitle(title)
     for column, asset in enumerate(ASSETS):
         axis = figure.add_subplot(grid[0, column])
         _plot_holdings(axis, steps, rows, asset)
