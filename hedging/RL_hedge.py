@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import DataLoader, random_split
 from tqdm import tqdm
 
-from functions.data_loader import get_market_mode, load_market
+from functions.data_loader import get_market_mode, load_market, market_premium
 from hedging.rl_core import Agent, HedgeEnv, build_dataset, evaluate, train
 from hedging.rl_core import ResBlock as ResBlock, rollout as rollout
 from utils.file_utils import load_yaml
@@ -18,19 +18,17 @@ def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
         for name, value in scores.items()
     )
 
-def _build_loaders(train_data, test_data, config, seed, swap_notation_price):
+
+def _build_loaders(full_train_dataset, test_dataset, config, seed):
     """
     데이터셋 3가지 (train, eval, test) 받기
     """
-    full_train_dataset = build_dataset(train_data, swap_notional=swap_notation_price)
     val_size = max(1, min(10_000, len(full_train_dataset) // 10))
     train_dataset, valid_dataset = random_split(
         full_train_dataset,
         [len(full_train_dataset) - val_size, val_size],
         generator=torch.Generator().manual_seed(42),
     )
-    test_dataset = build_dataset(test_data, swap_notional=swap_notation_price)
-
     torch.manual_seed(seed)
     train_loader = DataLoader(
         train_dataset,
@@ -60,13 +58,11 @@ def _create_run_directory(root_dir, config, policy, env, seed, *, market_mode):
 def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_key):
     best_path = os.path.join(run_dir, "best.pt")    # 가장 좋은 모델 저장
     temp_path = os.path.join(run_dir, "best.tmp")   # 가장 좋은 모델 임시 파일 저장
-    best_checkpoint_es = float("inf")
+    best_checkpoint = {"valid_es": float("inf"), "epoch": None, "update": None}
 
     def save_best_if_improved(scores, *, epoch_number, update) -> bool:
-        nonlocal best_checkpoint_es
-
         valid_es = scores[es_key]
-        if not math.isfinite(valid_es) or valid_es >= best_checkpoint_es:
+        if not math.isfinite(valid_es) or valid_es >= best_checkpoint["valid_es"]:
             return False
 
         torch.save(
@@ -89,7 +85,7 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
             temp_path,
         )
         os.replace(temp_path, best_path)
-        best_checkpoint_es = valid_es
+        best_checkpoint.update(valid_es=valid_es, epoch=epoch_number, update=update)
 
         tqdm.write(
             f"Saved best | Epoch {epoch_number} | step {update:,} | "
@@ -97,7 +93,7 @@ def _make_checkpoint_saver(run_dir, config, policy, env, *, premium, seed, es_ke
         )
         return True
 
-    return best_path, save_best_if_improved
+    return best_path, save_best_if_improved, best_checkpoint
 
 
 def _evaluate_with_holdings(env, policy, loader, device, premium, es_level):
@@ -125,6 +121,7 @@ def _fit_model(
     epoch = config["epoch"]
     es_level = config["ES_level"]
     es_key = f"Loss ES{es_level * 100:g}"
+    swap_notional = config["market"]["swap_notation_price"]
     patience = config.get("early_stop_patience")
     scheduler_config = config.get("lr_scheduler")
     scheduler = None
@@ -147,12 +144,10 @@ def _fit_model(
             optimizer, [warmup, cosine], milestones=[warmup_steps],
         )
 
-    best_path, save_best_if_improved = _make_checkpoint_saver(
+    best_path, save_best_if_improved, best_checkpoint = _make_checkpoint_saver(
         run_dir, config, policy, env, premium=premium, seed=seed, es_key=es_key,
     )
 
-    best_valid_es = float("inf")
-    best_epoch = None
     stale_epochs = 0
     history = []
     step_history = []
@@ -160,18 +155,22 @@ def _fit_model(
     diagnostic_history = []
     updates_per_epoch = len(train_loader)
 
-    def save_current_report():
+    def save_current_report(*, render_plot=True):
         save_training_report(
-            run_dir, history, es_level, best_epoch,
+            run_dir, history, es_level, best_checkpoint["epoch"],
+            best_update=best_checkpoint["update"],
             initial_stock_price=initial_stock_price,
             update_history=validation_updates,
             diagnostic_history=diagnostic_history,
+            render_plot=render_plot,
         )
 
     def record_diagnostics(update, holding_batches, hedge_effect):
         diagnostic_history.append({
             "update": update,
-            **validation_diagnostics(torch.cat(holding_batches), hedge_effect),
+            **validation_diagnostics(
+                torch.cat(holding_batches), hedge_effect, swap_notional=swap_notional,
+            ),
         })
 
     def record_validation_update(update, batch_es):
@@ -201,7 +200,7 @@ def _fit_model(
             f"Valid | step {update:,}\n"
             f"{format_scores(scores, initial_stock_price)}\n"
         )
-        save_current_report()
+        save_current_report(render_plot=False)
 
     if epoch < 1 or (patience is not None and patience < 1):
         raise ValueError("epoch and early_stop_patience must be positive")
@@ -222,6 +221,7 @@ def _fit_model(
 
         train_loss = train(
             env, policy, train_loader, optimizer, device, es_level,
+            mean_loss_weight=float(config.get("mean_loss_weight", 0.0)),
             scheduler=scheduler,
             update_offset=(epo - 1) * updates_per_epoch,
             on_log_step=record_validation_update,
@@ -247,16 +247,12 @@ def _fit_model(
         )
         stale_epochs = 0 if saved_during_epoch or saved_at_epoch_end else stale_epochs + 1
 
-        valid_es = val_scores[es_key]
-        if valid_es < best_valid_es:
-            best_valid_es = valid_es
-            best_epoch = epo
-
         holdings = torch.cat(valid_holdings)
         history.append(epoch_metrics(
             epo, train_loss, val_scores, es_key, holdings, hedge_effect=valid_hedge_effect,
+            swap_notional=swap_notional,
         ))
-        step_history.append(step_holding_metrics(holdings, epoch=epo))
+        step_history.append(step_holding_metrics(holdings, epoch=epo, swap_notional=swap_notional))
         history[-1]["update"] = last_update
 
         if validation_updates and validation_updates[-1]["update"] == last_update:
@@ -297,6 +293,7 @@ def _test_saved_policy(
     save_test_holdings(
         run_dir, torch.cat(test_holdings), checkpoint["epoch"], es_key, scores[es_key],
         hedge_effect={**test_hedge_effect, "paths": len(test_loader.dataset)},
+        swap_notional=checkpoint.get("swap_notional", 1.0),
     )
 
     print(f"\nTest results (include premium) | {len(test_loader.dataset):,} paths")
@@ -313,22 +310,7 @@ def main() -> None:
     config = load_yaml(config_path)
     data_id = config["data_id"]
     train_path = os.path.join(config["data_dir"], f"train/market_{data_id}.pt")
-    train_data: dict = load_market(train_path)
-    test_data: dict = load_market(
-        os.path.join(config["data_dir"], f"test/market_{data_id}.pt"), split="test"
-    )
-
-    """"""
-    # for key, val in train_data.items():
-    #     print(key)
-    #     print(type(val))
-    #     if isinstance(val, torch.Tensor):
-    #         print(val.shape)
-    #     else:
-    #         print(val)
-    #     print()
-    # print()
-    """"""
+    test_path = os.path.join(config["data_dir"], f"test/market_{data_id}.pt")
 
     market_config = config.get("market", config)
     stock_cost_rate = market_config.get("stock_cost_rate")
@@ -338,10 +320,16 @@ def main() -> None:
     if swap_cost_rate is None:
         swap_cost_rate = stock_cost_rate
 
-    premium = train_data["payoff"].mean().item()
+    train_data = load_market(train_path)
+    premium = market_premium(train_data, train_path)
     initial_stock_price = train_data["stock"][0, 0].item()
+    market_mode = get_market_mode(train_data, train_path)
+    train_dataset = build_dataset(train_data, swap_notional=swap_notation_price)
+    del train_data
+    test_dataset = build_dataset(load_market(test_path, split="test"), swap_notional=swap_notation_price)
+
     seed = config.get("seed", 1997)
-    train_loader, valid_loader, test_loader = _build_loaders(train_data, test_data, config, seed, swap_notation_price)
+    train_loader, valid_loader, test_loader = _build_loaders(train_dataset, test_dataset, config, seed)
 
     env = HedgeEnv(stock_cost_rate=stock_cost_rate, swap_cost_rate=swap_cost_rate)
     policy = Agent(
@@ -352,10 +340,7 @@ def main() -> None:
     )
     policy.to(device)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=config["lr"])
-    run_dir = _create_run_directory(
-        root_dir, config, policy, env, seed,
-        market_mode=get_market_mode(train_data, train_path),
-    )
+    run_dir = _create_run_directory(root_dir, config, policy, env, seed, market_mode=market_mode)
 
     best_path = _fit_model(
         env, policy, optimizer, train_loader, valid_loader, device,

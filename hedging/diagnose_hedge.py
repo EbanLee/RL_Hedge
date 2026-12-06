@@ -11,10 +11,14 @@ import torch
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
+from yaml import YAMLError
 
-from functions.data_loader import MARKET_MODES, get_market_mode, load_market, sample_market
-from functions.pnl import compute_pnl, summarize_pnl
+from functions.data_loader import MARKET_MODES, get_market_mode, load_market, market_premium, sample_market
+from functions.pnl import compute_pnl, summarize_pnl, validate_es_level
 from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
+from hedging.evaluate_hedge import (
+    DEFAULT_CONFIG, evaluation_fee_rates, load_evaluation_settings, validate_evaluation_terms,
+)
 from hedging.rl_core import Agent, HedgeEnv, build_dataset, rollout
 from utils.file_utils import load_yaml
 
@@ -26,8 +30,8 @@ HESTON_COLOR = "#4d59a8"
 
 
 class Performance(NamedTuple):
-    es95_before_fees: float
-    es95_after_fees: float
+    es_before_fees: float
+    es_after_fees: float
     mean_loss_before_fees: float
     mean_loss_after_fees: float
     mean_stock_fee: float
@@ -85,6 +89,7 @@ def print_summary(bands, step):
         {0, n_steps // 4, n_steps // 2, 3 * n_steps // 4, n_steps - 1, step}
     )
     print("\nAcross paths (P10 / P50 / P90)")
+    print("Swap quantities are per option at notional 1.")
     print(f"{'Step':>4}  " + "  ".join(f"{name:>28}" for name in bands))
     for t in steps:
         cells = [
@@ -134,7 +139,7 @@ def comparison_positions(stock_prices, holdings, band_width, swap_band_width):
     return strategies
 
 
-def evaluate_performance(market, strategies, premium, fee_scenarios):
+def evaluate_performance(market, strategies, premium, fee_scenarios, *, es_level=0.95):
     """Evaluate fixed hedge quantities before fees and after each fee scenario."""
     payoff = market["payoff"]
     unhedged_pnl = premium - payoff
@@ -157,12 +162,12 @@ def evaluate_performance(market, strategies, premium, fee_scenarios):
             gross_pnl = gross_pnl + swap["hedge_gain"]
             swap_notional = swap["transaction_cost"]
 
-        mean_before, _, es_before, _ = summarize_pnl(gross_pnl, zero)
+        mean_before, _, es_before, _ = summarize_pnl(gross_pnl, zero, es_level=es_level)
         for (stock_rate, swap_rate), scores in results.items():
             stock_fee = stock_rate * stock_notional
             swap_fee = swap_rate * swap_notional
             fees = stock_fee + swap_fee
-            mean_after, _, es_after, _ = summarize_pnl(gross_pnl - fees, fees)
+            mean_after, _, es_after, _ = summarize_pnl(gross_pnl - fees, fees, es_level=es_level)
             scores[name] = Performance(
                 es_before, es_after, -mean_before, -mean_after,
                 stock_fee.mean().item(), swap_fee.mean().item(),
@@ -170,7 +175,8 @@ def evaluate_performance(market, strategies, premium, fee_scenarios):
     return results
 
 
-def print_performance(results, premium):
+def print_performance(results, premium, *, es_level=0.95):
+    es_label = f"ES{es_level * 100:g}"
     comparisons = (
         ("Add BS stock band", "BS delta", "BS delta (band)"),
         ("Add Heston stock band", "Heston stock only", "Heston stock only (band)"),
@@ -185,20 +191,20 @@ def print_performance(results, premium):
             f"Stock fee {stock_rate:.3%} | Swap fee {swap_rate:.3%}"
         )
         print(
-            f"{'Strategy':<29} {'ES95 pre':>10} {'ES95 net':>10} {'ES95 cut':>10} "
+            f"{'Strategy':<29} {es_label + ' pre':>10} {es_label + ' net':>10} {es_label + ' cut':>10} "
             f"{'Mean L pre':>10} {'Mean L net':>10} {'Mean L cut':>10} {'Mean fee':>10}"
         )
         for name, score in scores.items():
-            es_cut = unhedged.es95_after_fees - score.es95_after_fees
+            es_cut = unhedged.es_after_fees - score.es_after_fees
             mean_cut = unhedged.mean_loss_after_fees - score.mean_loss_after_fees
             print(
-                f"{name:<29} {score.es95_before_fees:>10.5f} {score.es95_after_fees:>10.5f} "
+                f"{name:<29} {score.es_before_fees:>10.5f} {score.es_after_fees:>10.5f} "
                 f"{es_cut:>+10.5f} {score.mean_loss_before_fees:>10.5f} "
                 f"{score.mean_loss_after_fees:>10.5f} {mean_cut:>+10.5f} {score.mean_fee:>10.5f}"
             )
         print("Cuts measure the reduction versus no hedge. Mean L is signed mean loss.")
         print(
-            f"\n{'Change vs matching baseline':<35} {'ES95 change':>12} "
+            f"\n{'Change vs matching baseline':<35} {es_label + ' change':>12} "
             f"{'Mean L change':>14} {'Fee change':>12}"
         )
         for label, base, variant in comparisons:
@@ -206,7 +212,7 @@ def print_performance(results, premium):
                 continue
             before, after = scores[base], scores[variant]
             print(
-                f"{label:<35} {after.es95_after_fees - before.es95_after_fees:>+12.5f} "
+                f"{label:<35} {after.es_after_fees - before.es_after_fees:>+12.5f} "
                 f"{after.mean_loss_after_fees - before.mean_loss_after_fees:>+14.5f} "
                 f"{after.mean_fee - before.mean_fee:>+12.5f}"
             )
@@ -232,7 +238,7 @@ def plot_loss_comparison(axis, rows, before, after, unhedged):
     label_amounts(axis, rows, after)
 
 
-def save_performance_plot(results, path, *, n_paths, premium, band_width, swap_band_width):
+def save_performance_plot(results, path, *, n_paths, premium, band_width, swap_band_width, es_level=0.95):
     figure = Figure(figsize=(13.5, 1.5 + 3.6 * len(results)), layout="constrained")
     FigureCanvasAgg(figure)
     axes = figure.subplots(len(results), 3, sharex="col", sharey=True, squeeze=False)
@@ -243,8 +249,8 @@ def save_performance_plot(results, path, *, n_paths, premium, band_width, swap_b
         rows = range(len(scores))
         metrics = list(scores.values())
         plot_loss_comparison(
-            es_axis, rows, [score.es95_before_fees for score in metrics],
-            [score.es95_after_fees for score in metrics], unhedged.es95_after_fees,
+            es_axis, rows, [score.es_before_fees for score in metrics],
+            [score.es_after_fees for score in metrics], unhedged.es_after_fees,
         )
         plot_loss_comparison(
             mean_axis, rows, [score.mean_loss_before_fees for score in metrics],
@@ -255,7 +261,7 @@ def save_performance_plot(results, path, *, n_paths, premium, band_width, swap_b
         fee_axis.barh(rows, stock_fees, height=0.6, color="#5171a1", label="Stock fees")
         fee_axis.barh(rows, swap_fees, left=stock_fees, height=0.6, color="#c58b43", label="Swap fees")
         label_amounts(fee_axis, rows, [score.mean_fee for score in metrics])
-        es_axis.set_title("Loss ES95")
+        es_axis.set_title(f"Loss ES{es_level * 100:g}")
         mean_axis.set_title(f"Stock fee {stock_rate:.3%} · Swap fee {swap_rate:.3%}\nMean loss")
         fee_axis.set_title("Mean transaction cost")
         es_axis.set_yticks(rows, list(scores))
@@ -398,6 +404,10 @@ def find_checkpoint(models_dir: Path, run_folder: Path) -> Path:
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--config", type=Path, default=DEFAULT_CONFIG,
+        help="Evaluation YAML for common premium, fees and ES level.",
+    )
+    parser.add_argument(
         "--checkpoint", type=Path, required=True,
         help="Run name or mode/run name under models/rl_hedge (e.g. fixed/my_run)",
     )
@@ -426,8 +436,10 @@ def main():
     parser.add_argument(
         "--cost-rates", type=float, nargs="+", metavar="RATE",
         help="Reprice fixed holdings at each rate, applied to both stock and swap. "
-             "By default use the checkpoint's fees.",
+             "By default use the evaluation YAML fees.",
     )
+    parser.add_argument("--premium", type=float, help="Override the evaluation market premium.")
+    parser.add_argument("--es-level", type=float, help="Override the evaluation ES level.")
     args = parser.parse_args()
     if args.paths < 1:
         parser.error("--paths must be positive")
@@ -437,15 +449,26 @@ def main():
         parser.error("--band-width must be finite and nonnegative")
     if not isfinite(args.swap_band_width) or args.swap_band_width < 0:
         parser.error("--swap-band-width must be finite and nonnegative")
-    if args.cost_rates and any(not isfinite(rate) or rate < 0 for rate in args.cost_rates):
-        parser.error("--cost-rates must be finite and nonnegative")
+    try:
+        settings = load_evaluation_settings(args.config)
+        premium_override = args.premium if args.premium is not None else settings["premium"]
+        stock_rates = args.cost_rates if args.cost_rates is not None else settings["cost_rates"]
+        swap_rates = None if args.cost_rates is not None else settings["swap_cost_rates"]
+        es_level = args.es_level if args.es_level is not None else settings["es_level"]
+        validate_evaluation_terms(premium_override, stock_rates, swap_rates)
+        validate_es_level(es_level)
+    except (OSError, TypeError, ValueError, YAMLError) as error:
+        parser.error(str(error))
 
     try:
         checkpoint_path = find_checkpoint(REPO_ROOT / "models" / "rl_hedge", args.checkpoint)
     except (FileNotFoundError, ValueError) as error:
         parser.error(str(error))
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    train_config = checkpoint.get("train_config", {})
     swap_notional = checkpoint.get("swap_notional")
+    if swap_notional is None:
+        swap_notional = train_config.get("market", {}).get("swap_notation_price")
     if swap_notional is None:
         config_path = REPO_ROOT / "hedging/configs/RL_hedge.yaml"
         config = load_yaml(config_path)
@@ -453,7 +476,6 @@ def main():
 
     test_path = args.test_market
     if test_path is None:
-        train_config = checkpoint.get("train_config", {})
         data_dir = train_config.get("data_dir")
         if data_dir is None:
             data_dir = load_yaml(REPO_ROOT / "hedging/configs/RL_hedge.yaml")["data_dir"]
@@ -462,7 +484,12 @@ def main():
     if not test_path.is_file():
         parser.error(f"Test market not found at {test_path}. Use --test-market to specify its path.")
 
-    market = sample_market(load_market(test_path, split="test"), args.paths, seed=42)
+    market = load_market(test_path, split="test")
+    try:
+        premium = market_premium(market, test_path, premium_override)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    market = sample_market(market, args.paths, seed=42)
     test_mode = get_market_mode(market, test_path)
     n_paths, n_prices = market["stock"].shape
     n_steps = n_prices - 1
@@ -506,17 +533,16 @@ def main():
     print_summary(bands, step)
     print_market_groups(states, holdings, step)
 
-    premium = checkpoint.get("premium", 0.0)
-    if "premium" not in checkpoint:
-        print("Premium defaults to 0 for this checkpoint.")
-    fee_scenarios = [(checkpoint["stock_cost_rate"], checkpoint["swap_cost_rate"])]
-    if args.cost_rates:
-        fee_scenarios = [(rate, rate) for rate in dict.fromkeys(args.cost_rates)]
+    fee_scenarios = [
+        (stock_rate, swap_rate)
+        for stock_rate, rates in evaluation_fee_rates(stock_rates, swap_rates)
+        for swap_rate in rates
+    ]
     strategies = comparison_positions(
         market["stock"], holdings, args.band_width, args.swap_band_width,
     )
-    performance = evaluate_performance(market, strategies, premium, fee_scenarios)
-    print_performance(performance, premium)
+    performance = evaluate_performance(market, strategies, premium, fee_scenarios, es_level=es_level)
+    print_performance(performance, premium, es_level=es_level)
 
     suffix = "_with_heston" if args.with_heston else ""
     file_name = args.checkpoint.with_name(
@@ -531,7 +557,7 @@ def main():
     performance_path = save_path / f"{args.checkpoint.name}_hedge_performance.png"
     save_performance_plot(
         performance, performance_path, n_paths=n_paths, premium=premium,
-        band_width=args.band_width, swap_band_width=args.swap_band_width,
+        band_width=args.band_width, swap_band_width=args.swap_band_width, es_level=es_level,
     )
     print(f"Saved {performance_path.relative_to(REPO_ROOT)}")
 

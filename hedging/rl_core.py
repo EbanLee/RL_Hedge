@@ -1,12 +1,13 @@
 """RL policy, market environment, and batch training and evaluation."""
 
-import math
 from collections.abc import Callable
 
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
+
+from functions.pnl import expected_shortfall
 
 
 class HedgeEnv:
@@ -157,13 +158,13 @@ def train(
     device,
     es_level: float,
     *,
+    mean_loss_weight: float = 0.0,
     scheduler=None,
     update_offset: int = 0,
     on_log_step: Callable[[int, float], None] | None = None
 ) -> float:
     policy.train()
-    tail_fraction = round(1.0 - es_level, 12)
-    batch_losses = []
+    batch_es_values = []
 
     for batch_index, batch in enumerate(loader, start=1):
         batch = [tensor.to(device) for tensor in batch]
@@ -172,9 +173,14 @@ def train(
         initial_stock_prices = batch[1][:, 0, 0]
         rewards, costs = rollout(env, policy, batch)
         path_losses = -rewards / initial_stock_prices
-        tail_count = math.ceil(path_losses.numel() * tail_fraction)
-        loss = path_losses.topk(tail_count).values.mean()
-        batch_losses.append(loss.detach())
+
+        # Mean Loss와 ES Loss의 비율 지정 (mean_loss_weight=0 이면 ES만 사용)
+        batch_es = expected_shortfall(path_losses, es_level)
+        loss = (
+            (1.0 - mean_loss_weight) * batch_es
+            + mean_loss_weight * path_losses.mean()
+        )
+        batch_es_values.append(batch_es.detach())
 
         loss.backward()
         optimizer.step()
@@ -184,16 +190,16 @@ def train(
 
         update = update_offset + batch_index
         if update % 200 == 0:
-            batch_es = loss.item()
+            batch_es_value = batch_es.item()
             tqdm.write(
                 f"step {update:,}:\n Train |\n"
-                f"ES{es_level * 100:g}:\t"
-                f"Loss (ratio per S0) = {loss.item():.4%} | Cost = {costs.mean().item():.4f}"
+                f"ES{es_level * 100:g} = {batch_es_value:.4%}|\t"
+                f"TrainLoss (ratio per S0) = {loss.item():.4%} | Cost = {costs.mean().item():.4f}"
             )
             if on_log_step is not None:
-                on_log_step(update, batch_es)
+                on_log_step(update, batch_es_value)
 
-    return torch.stack(batch_losses).mean().item()
+    return torch.stack(batch_es_values).mean().item()
 
 
 def _pnl_with_hedges_removed(actions, prices, unit_cost, full_pnl, no_hedge_pnl):
@@ -266,14 +272,11 @@ def evaluate(
     net_pnl = torch.cat(pnl_batches)
     total_costs = torch.cat(cost_batches)
 
-    tail_fraction = round(1.0 - es_level, 12)
-    tail_count = math.ceil(net_pnl.numel() * tail_fraction)
-    worst_losses = (-net_pnl).topk(tail_count).values
-    loss_es = worst_losses.mean().item()
+    loss_es = expected_shortfall(-net_pnl, es_level).item()
 
     if hedge_effect is not None:
         alternative_losses = -torch.cat(pnl_with_hedges_removed)
-        alternative_es = alternative_losses.topk(tail_count, dim=0).values.mean(dim=0)
+        alternative_es = expected_shortfall(alternative_losses, es_level)
         without_stock, without_swap, without_both = alternative_es.tolist()
         hedge_effect.update(
             es_with_both=loss_es,

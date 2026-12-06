@@ -11,7 +11,10 @@ from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 ASSETS = ("stock", "swap")
 ASSET_COLORS = {"stock": "#176b91", "swap": "#a15329"}
-ASSET_UNITS = {"stock": "Shares per option", "swap": "Swap units per option"}
+ASSET_UNITS = {
+    "stock": "Shares per option",
+    "swap": "Swap units per option (notional 1)",
+}
 PERCENTILES = (10, 50, 90)
 
 
@@ -20,26 +23,30 @@ def _quantiles(holdings):
     return torch.quantile(holdings, holdings.new_tensor([0.10, 0.50, 0.90]), dim=0)
 
 
-def _holding_columns(bands):
-    return {
-        f"{asset}_p{percentile}": bands[p, a].item()
+def _holding_columns(bands, swap_notional):
+    unit_scales = (1.0, swap_notional)
+    columns = {
+        f"{asset}_p{percentile}": bands[p, a].item() * unit_scales[a]
         for a, asset in enumerate(ASSETS)
         for p, percentile in enumerate(PERCENTILES)
     }
+    return {**columns, "swap_unit_notional": 1}
 
 
-def validation_diagnostics(holdings, hedge_effect):
+def validation_diagnostics(holdings, hedge_effect, *, swap_notional=1.0):
     return {
         **{
             f"validation_{name}": value for name, value in hedge_effect.items()
             if name != "es_with_both"
         },
         "validation_holding_paths": holdings.shape[0],
-        **_holding_columns(_quantiles(holdings.flatten(0, 1))),
+        **_holding_columns(_quantiles(holdings.flatten(0, 1)), swap_notional),
     }
 
 
-def epoch_metrics(epoch, train_loss, validation, es_key, holdings, *, hedge_effect):
+def epoch_metrics(
+    epoch, train_loss, validation, es_key, holdings, *, hedge_effect, swap_notional=1.0,
+):
     """Summarize holdings across the sampled validation paths and hedge steps."""
     return {
         "epoch": epoch,
@@ -48,16 +55,16 @@ def epoch_metrics(epoch, train_loss, validation, es_key, holdings, *, hedge_effe
         "validation_mean_pnl": validation["Mean P&L"],
         "validation_pnl_std": validation["P&L std"],
         "validation_mean_cost": validation["Mean cost"],
-        **validation_diagnostics(holdings, hedge_effect),
+        **validation_diagnostics(holdings, hedge_effect, swap_notional=swap_notional),
     }
 
 
-def step_holding_metrics(holdings, **metadata):
+def step_holding_metrics(holdings, *, swap_notional=1.0, **metadata):
     """Compute quantity percentiles across paths at each hedge step."""
     bands = _quantiles(holdings)
     return [
         {"step": step, **metadata, "sampled_paths": len(holdings),
-         **_holding_columns(bands[:, step])}
+         **_holding_columns(bands[:, step], swap_notional)}
         for step in range(holdings.shape[1])
     ]
 
@@ -98,12 +105,15 @@ def _plot_holdings(axis, x, rows, asset):
 def save_training_report(
     run_dir, history, es_level, best_epoch, *,
     initial_stock_price, update_history=None, diagnostic_history=None,
+    render_plot=True, best_update=None,
 ):
     run_dir = Path(run_dir)
-    if history:
+    if render_plot and history:
         _write_csv(run_dir / "training_history.csv", history)
     if update_history:
         _write_csv(run_dir / "training_updates.csv", update_history)
+    if not render_plot:
+        return
 
     by_update = update_history is not None
     loss_rows = update_history if by_update else history
@@ -180,12 +190,23 @@ def save_training_report(
         _style_axis(axis, "Epoch" if diagnostic_history is None else "Training update")
 
     if best_epoch is not None:
-        best_row = next(row for row in history if row["epoch"] == best_epoch)
-        for axes, x in ((loss_axes, best_row[x_key]), (diagnostic_axes, best_row[diagnostic_key])):
+        best_row = {"epoch": best_epoch, "update": best_update}
+        label = f"Best epoch {best_epoch}"
+        if best_update is not None:
+            label += f" | step {best_update:,}"
+        else:
+            best_row = next(
+                (row for row in history if row["epoch"] == best_epoch),
+                best_row,
+            )
+        for axes, key in ((loss_axes, x_key), (diagnostic_axes, diagnostic_key)):
+            x = best_row.get(key)
+            if x is None:
+                continue
             for axis in axes:
                 axis.axvline(
                     x, color="#616161", linestyle="--", linewidth=1,
-                    label=f"Best epoch {best_epoch}",
+                    label=label,
                 )
     if best_epoch is not None or (by_update and history):
         valid_axis.legend(frameon=False)
@@ -251,10 +272,12 @@ def _plot_test_effect(axis, es_key, hedge_effect):
             cell.set_text_props(weight="bold")
 
 
-def save_test_holdings(run_dir, holdings, epoch, es_key, test_es, *, hedge_effect=None):
+def save_test_holdings(
+    run_dir, holdings, epoch, es_key, test_es, *, hedge_effect=None, swap_notional=1.0,
+):
     """Plot the best checkpoint's holdings across sampled test paths by step."""
     run_dir = Path(run_dir)
-    rows = step_holding_metrics(holdings, checkpoint_epoch=epoch)
+    rows = step_holding_metrics(holdings, checkpoint_epoch=epoch, swap_notional=swap_notional)
     steps = [row["step"] for row in rows]
     _write_csv(run_dir / "test_holdings.csv", rows)
     rows_in_figure = 2 if hedge_effect is not None else 1

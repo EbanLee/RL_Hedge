@@ -73,7 +73,7 @@ for key, value in train.items():
     elif isinstance(value, dict):
         for k, v in value.items():
             print(f"{k} - ", end="")
-            if isinstance(value, torch.Tensor):
+            if isinstance(v, torch.Tensor) and v.ndim and v.numel():
                 print(v[0])
             else:
                 print(v)

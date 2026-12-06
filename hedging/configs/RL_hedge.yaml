@@ -3,16 +3,17 @@ data_id: "20261202_142217_de357ab2"
 
 input_dim: 6
 hidden_dim: 64
-block_num: 2
+block_num: 4
 batch_size: 2048
 epoch: 20
 ES_level: 0.95
+mean_loss_weight: 0.2   # MeanLoss의 가중치, ESLOSS 가중치는 1-weight (0이면 ESLoss만 사용)
 drop_rate: null  # null이면 dropout 안함
-lr: 0.007
+lr: 0.001
 lr_scheduler:   # null이면 스케쥴러 안씀
   warmup_ratio: 0.06
-  start_factor: 0.1
-  min_lr: 0.00001
+  start_factor: 0.4
+  min_lr: 0.00005
 
 eval_batch_size: 5000
 

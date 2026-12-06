@@ -5,8 +5,8 @@ from pathlib import Path
 import torch
 from yaml import YAMLError
 
-from functions.data_loader import load_market, sample_market
-from functions.pnl import compute_pnl, summarize_pnl
+from functions.data_loader import load_market, market_premium, sample_market
+from functions.pnl import compute_pnl, summarize_pnl, validate_es_level
 from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
 from hedging.variance_hedge import fit_swap_weights, swap_basis_gains, swap_features
 from utils.file_utils import load_yaml
@@ -49,6 +49,11 @@ def format_metrics(amounts, premium, width):
     return "  ".join(columns)
 
 
+def evaluation_fee_rates(stock_rates, swap_rates):
+    for stock_rate in stock_rates:
+        yield stock_rate, swap_rates if swap_rates is not None else (stock_rate,)
+
+
 def print_combined_comparison(market, train, premium, args, heston):
     stocks = list(stock_candidates(market, args, heston))
     model_swaps = []
@@ -71,15 +76,17 @@ def print_combined_comparison(market, train, premium, args, heston):
     stock_width = max(20, max(len(name) for _, name, _ in stocks))
     swap_width = max(23, max((len(name) for name, _ in model_swaps), default=0))
     metric_width = 21
-    names = ("Mean P&L", "P&L std", "Loss ES95", "Mean cost", "Mean stock cost", "Mean swap cost")
+    names = (
+        "Mean P&L", "P&L std", f"Loss ES{args.es_level * 100:g}",
+        "Mean cost", "Mean stock cost", "Mean swap cost",
+    )
     headers = "  ".join(f"{name:^{metric_width}}" for name in names)
 
-    for stock_rate in args.cost_rates:
+    for stock_rate, swap_rates in evaluation_fee_rates(args.cost_rates, args.swap_cost_rates):
         print(
             f"{'Stock strategy':<{stock_width}} {'Swap strategy':<{swap_width}} {'Stock fee':>10} "
             f"{'Swap fee':>10}  {headers}".rstrip()
         )
-        swap_rates = args.swap_cost_rates if args.swap_cost_rates is not None else (stock_rate,)
         for policy, name, positions in stocks:
             stock_pnl = compute_pnl(
                 stock_prices, positions, market["payoff"],
@@ -88,7 +95,10 @@ def print_combined_comparison(market, train, premium, args, heston):
             net_stock = stock_pnl["net_pnl"]
             stock_cost = stock_pnl["transaction_cost"]
             base_name = "No Hedge" if policy == "No stock" else name
-            amounts = (*summarize_pnl(net_stock, stock_cost), stock_cost.mean().item(), 0.0)
+            amounts = (
+                *summarize_pnl(net_stock, stock_cost, es_level=args.es_level),
+                stock_cost.mean().item(), 0.0,
+            )
             print(
                 f"{base_name:<{stock_width}} {'None':<{swap_width}} "
                 f"{stock_rate:>10.3%} {'-':>10}  "
@@ -115,7 +125,7 @@ def print_combined_comparison(market, train, premium, args, heston):
                     swap_cost = swap_pnl["transaction_cost"]
                     net_pnl = net_stock + swap_pnl["net_pnl"]
                     amounts = (
-                        *summarize_pnl(net_pnl, stock_cost + swap_cost),
+                        *summarize_pnl(net_pnl, stock_cost + swap_cost, es_level=args.es_level),
                         stock_cost.mean().item(),
                         swap_cost.mean().item(),
                     )
@@ -134,6 +144,35 @@ def read_config(path: Path) -> dict:
     if not isinstance(settings, dict):
         raise ValueError(f"Expected a YAML mapping in {path}")
     return settings
+
+
+def load_evaluation_settings(path: Path) -> dict:
+    settings = read_config(DEFAULT_CONFIG)
+    if path.resolve() != DEFAULT_CONFIG:
+        overrides = read_config(path)
+        unknown = overrides.keys() - settings.keys()
+        if unknown:
+            raise ValueError(f"Unknown settings in {path}: {', '.join(sorted(map(str, unknown)))}")
+        settings.update(overrides)
+    return settings
+
+
+def _validate_nonnegative_list(name, values, *, allow_empty=False):
+    if not isinstance(values, list) or any(
+        type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for value in values
+    ):
+        raise ValueError(f"{name} must be a list of finite nonnegative numbers")
+    if not allow_empty and not values:
+        raise ValueError(f"{name} must contain at least one rate")
+
+
+def validate_evaluation_terms(premium, cost_rates, swap_cost_rates):
+    if premium is not None and (type(premium) not in (int, float) or not math.isfinite(premium)):
+        raise ValueError("premium must be a finite number or null")
+    _validate_nonnegative_list("cost_rates", cost_rates)
+    if swap_cost_rates is not None:
+        _validate_nonnegative_list("swap_cost_rates", swap_cost_rates)
 
 
 def validate_config(args: Namespace) -> None:
@@ -156,21 +195,10 @@ def validate_config(args: Namespace) -> None:
         raise ValueError("max_paths must be a positive integer or null")
     if type(args.sample_seed) is not int:
         raise ValueError("sample_seed must be an integer")
-    if args.premium is not None and (
-        type(args.premium) not in (int, float) or not math.isfinite(args.premium)
-    ):
-        raise ValueError("premium must be a finite number or null")
-    for name in ("cost_rates", "swap_cost_rates", "band_widths", "swap_band_widths"):
-        values = getattr(args, name)
-        if name == "swap_cost_rates" and values is None:
-            continue
-        if not isinstance(values, list) or any(
-            type(value) not in (int, float) or not math.isfinite(value) or value < 0
-            for value in values
-        ):
-            raise ValueError(f"{name} must be a list of finite nonnegative numbers")
-        if name in ("cost_rates", "swap_cost_rates") and not values:
-            raise ValueError(f"{name} must contain at least one rate")
+    validate_es_level(args.es_level)
+    validate_evaluation_terms(args.premium, args.cost_rates, args.swap_cost_rates)
+    for name in ("band_widths", "swap_band_widths"):
+        _validate_nonnegative_list(name, getattr(args, name), allow_empty=True)
     if args.swap_cost_rates is not None and not (args.with_heston or args.with_variance):
         raise ValueError("swap_cost_rates requires Heston or OLS hedging")
 
@@ -188,13 +216,7 @@ def load_evaluation_args() -> Namespace:
     cli = parser.parse_args()
 
     try:
-        settings = read_config(DEFAULT_CONFIG)
-        if cli.config.resolve() != DEFAULT_CONFIG:
-            overrides = read_config(cli.config)
-            unknown = overrides.keys() - settings.keys()
-            if unknown:
-                raise ValueError(f"Unknown settings in {cli.config}: {', '.join(sorted(map(str, unknown)))}")
-            settings.update(overrides)
+        settings = load_evaluation_settings(cli.config)
         if cli.all_paths:
             settings["max_paths"] = None
         args = Namespace(**settings)
@@ -216,9 +238,9 @@ def main() -> None:
     data_path = args.data_dir / args.split / filename
     market = load_market(data_path, split=args.split)
     train = market
-    if args.split == "test" and (args.premium is None or args.with_variance):
+    if args.split == "test" and args.with_variance:
         train = load_market(args.data_dir / "train" / filename, split="train")
-    premium = args.premium if args.premium is not None else train["payoff"].mean().item()
+    premium = market_premium(market, data_path, args.premium, train_market=train if args.with_variance else None)
     market = sample_market(market, args.max_paths, args.sample_seed)
 
     stock = market["stock"]
@@ -254,17 +276,16 @@ def main() -> None:
         )
     strategy_width = max(16, max(map(len, positions_by_strategy)))
     metric_width = 21
-    metric_names = ("Mean P&L", "P&L std", "Loss ES95", "Mean cost")
+    metric_names = ("Mean P&L", "P&L std", f"Loss ES{args.es_level * 100:g}", "Mean cost")
     metric_headers = "  ".join(f"{label:^{metric_width}}" for label in metric_names)
     print(f"{'Strategy':<{strategy_width}} {'Cost Rate':>10}  {metric_headers}".rstrip())
     for cost_rate in args.cost_rates:
-        # print(f"[Cost Rate]: {cost_rate:>10.2%}")
         for name, positions in positions_by_strategy.items():
             pnl = compute_pnl(
                 stock, positions, payoff, premium=premium, cost_rate=cost_rate
             )
             amounts = summarize_pnl(
-                pnl["net_pnl"], pnl["transaction_cost"]
+                pnl["net_pnl"], pnl["transaction_cost"], es_level=args.es_level,
             )
             metrics = format_metrics(amounts, premium, metric_width)
             print(f"{name:<{strategy_width}} {cost_rate:>10.2%}  {metrics}".rstrip())
