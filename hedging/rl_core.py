@@ -66,6 +66,9 @@ class HedgeEnv:
 
 
 class ResBlock(nn.Module):
+    """
+    입력 값들의 특징을 뽑아주는 Block
+    """
     def __init__(self, hidden_dim, drop_rate):
         super().__init__()
 
@@ -81,6 +84,26 @@ class ResBlock(nn.Module):
         return x + output
 
 
+class FFNNBlock(nn.Module):
+    """
+    벡터로 변환된 입력 특징들을 각 output에 따른 특징으로 변환하는 Block
+    """
+    def __init__(self, hidden_dim, head_dim=None):
+        super().__init__()
+        head_dim = head_dim if head_dim is not None else hidden_dim*2
+
+        self.LN = nn.LayerNorm(hidden_dim)
+        self.linear1 = nn.Linear(hidden_dim, head_dim)
+        self.act_fn = nn.LeakyReLU()
+        self.linear2 = nn.Linear(head_dim, hidden_dim)
+
+    def forward(self, x):
+        output = self.linear2(self.act_fn(self.linear1(self.LN(x))))
+        residual_result = x + output
+        return residual_result
+
+
+
 class Agent(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=2, drop_rate=0.1):
         super().__init__()
@@ -91,24 +114,36 @@ class Agent(nn.Module):
         self.activation_fn = nn.LeakyReLU()
         self.soft_plus = nn.Softplus()
 
-        mlp_blocks = [ResBlock(hidden_dim, drop_rate) for _ in range(block_num)]
+        self.res_blocks = [ResBlock(hidden_dim, drop_rate) for _ in range(block_num)]
 
-        self.net = nn.Sequential(
-            self.linear1,
-            self.activation_fn,
-            *mlp_blocks,
-            self.linear2,
-            self.soft_plus,
-        )
+        # 한번에 2가지 헤지 수량 다 출력
+        self.total_haed = nn.Sequential(nn.Linear(hidden_dim, 2), self.soft_plus)
+
+        # 2가지 헤지 수량 신경망 분리
+        self.stock_head = nn.Sequential(FFNNBlock(hidden_dim), nn.Linear(hidden_dim, 1), self.soft_plus)
+        self.swap_head = nn.Sequential(FFNNBlock(hidden_dim), nn.Linear(hidden_dim, 1), self.soft_plus)
+
+        self.mlp_block = nn.Sequential(
+                    self.linear1,
+                    self.activation_fn,
+                    *self.res_blocks,
+                )
+
 
     def forward(self, market_features, holdings):
         """
         새로운 Hedge 수량 (주식 수량, swap 수량) 반환
         """
-        inputs = torch.cat((market_features, holdings), dim=-1)  # [B, 6]
-        output = self.net(inputs)
 
-        return output  # [B, 2]
+        inputs = torch.cat((market_features, holdings), dim=-1)  # [B, 6]
+        mlp_output = self.mlp_block(inputs)
+        
+        # total_output = self.total_haed(mlp_output)      # hedge자산 2개의 수량 한번에 출력
+        stock_quantity = self.stock_head(mlp_output)
+        swap_quantity = self.swap_head(mlp_output)
+        total_output = torch.cat(stock_quantity, swap_quantity, dim=-1)
+
+        return total_output  # [B, 2]
 
 
 def build_dataset(market: dict, swap_notional: float = 1) -> TensorDataset:
