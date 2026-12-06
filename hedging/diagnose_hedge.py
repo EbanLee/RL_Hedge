@@ -11,6 +11,7 @@ import torch
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
+from torch import nn
 from yaml import YAMLError
 
 from functions.data_loader import MARKET_MODES, get_market_mode, load_market, market_premium, sample_market
@@ -19,7 +20,7 @@ from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
 from hedging.evaluate_hedge import (
     DEFAULT_CONFIG, evaluation_fee_rates, load_evaluation_settings, validate_evaluation_terms,
 )
-from hedging.rl_core import Agent, HedgeEnv, build_dataset, rollout
+from hedging.rl_core import Agent, HedgeEnv, ResBlock, build_dataset, rollout
 from utils.file_utils import load_yaml
 
 
@@ -42,6 +43,22 @@ class Performance(NamedTuple):
         return self.mean_stock_fee + self.mean_swap_fee
 
 
+class _LegacyAgent(nn.Module):
+    """Restore checkpoints trained with a single two-output linear head."""
+
+    def __init__(self, input_dim, hidden_dim, block_num):
+        super().__init__()
+        self.linear1 = nn.Linear(input_dim, hidden_dim)
+        self.linear2 = nn.Linear(hidden_dim, 2)
+        blocks = [ResBlock(hidden_dim, drop_rate=None) for _ in range(block_num)]
+        self.net = nn.Sequential(
+            self.linear1, nn.LeakyReLU(), *blocks, self.linear2, nn.Softplus(),
+        )
+
+    def forward(self, market_features, holdings):
+        return self.net(torch.cat((market_features, holdings), dim=-1))
+
+
 @torch.inference_mode()
 def predict_holdings(market, checkpoint, device, swap_notional):
     weights = checkpoint["policy_state_dict"]
@@ -49,9 +66,11 @@ def predict_holdings(market, checkpoint, device, swap_notional):
     block_num = checkpoint.get("train_config", {}).get("block_num")
     if block_num is None:
         # Older checkpoints may omit the depth. Each ResBlock has one LayerNorm.
+        trunk_prefix = "mlp_block." if "mlp_block.0.weight" in weights else "net."
         block_num = sum(
-            name.startswith("net.") and name.endswith(".LN.weight") for name in weights
+            name.startswith(trunk_prefix) and name.endswith(".LN.weight") for name in weights
         )
+    agent_type = Agent
     action_options = {}
     if "swap_action_scale" in weights:
         if "swap_action_scale" not in signature(Agent).parameters:
@@ -63,7 +82,15 @@ def predict_holdings(market, checkpoint, device, swap_notional):
             "swap_action_scale": weights["swap_action_scale"],
             "strike": market["metadata"]["config"]["market"]["K"],
         }
-    policy = Agent(
+    elif f"net.{block_num + 2}.weight" in weights:
+        # The old net contains the output layer after its input layers and ResBlocks.
+        agent_type = _LegacyAgent
+
+    head_weight = weights.get("stock_head.0.linear1.weight")
+    if head_weight is not None and "head_dim" in signature(agent_type).parameters:
+        action_options["head_dim"] = head_weight.shape[0]
+
+    policy = agent_type(
         input_dim=input_dim, hidden_dim=hidden_dim, block_num=block_num,
         **action_options,
     ).to(device)
