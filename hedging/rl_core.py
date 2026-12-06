@@ -141,7 +141,7 @@ class Agent(nn.Module):
         # total_output = self.total_haed(mlp_output)      # hedge자산 2개의 수량 한번에 출력
         stock_quantity = self.stock_head(mlp_output)
         swap_quantity = self.swap_head(mlp_output)
-        total_output = torch.cat(stock_quantity, swap_quantity, dim=-1)
+        total_output = torch.cat((stock_quantity, swap_quantity), dim=-1)
 
         return total_output  # [B, 2]
 
