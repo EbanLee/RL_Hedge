@@ -6,16 +6,12 @@ from torch.utils.data import TensorDataset, DataLoader
 from functions.data_loader import load_market
 
 ROOT_DIR = os.path.dirname(__file__)
-DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "fixed")
-RUN_ID = "20261120_181909_1e1e00d7"
+DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "random")
+RUN_ID = "20261202_142217_de357ab2"
 
-train_path = (
-    os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")
-)
+train_path = os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")
 
-test_path = (
-    os.path.join(DATA_PATH, "test", f"market_{RUN_ID}.pt")
-)
+test_path = os.path.join(DATA_PATH, "test", f"market_{RUN_ID}.pt")
 
 train = load_market(train_path, "train")
 test = load_market(test_path, "test")
@@ -51,17 +47,22 @@ print("Variance swap:", A.shape)
 print("Payoff:", payoff.shape)
 
 
-print(f"\n\n==================================== [전체 Train 데이터] ====================================\n\n")
+print(
+    f"\n\n==================================== [전체 Train 데이터] ====================================\n\n"
+)
 
 
 for key, value in train.items():
     if isinstance(value, torch.Tensor):
         print(f"{key} - {value.shape}, {value.dtype}")
     elif isinstance(value, dict):
-        print(f"{key} - ", {
-            k: v.shape if isinstance(v, torch.Tensor) else type(v).__name__
-            for k, v in value.items()
-        })
+        print(
+            f"{key} - ",
+            {
+                k: v.shape if isinstance(v, torch.Tensor) else type(v).__name__
+                for k, v in value.items()
+            },
+        )
 
 print("\n================================================\n")
 
@@ -73,9 +74,8 @@ for key, value in train.items():
     elif isinstance(value, dict):
         for k, v in value.items():
             print(f"{k} - ", end="")
-            if isinstance(value, torch.Tensor):
+            if isinstance(v, torch.Tensor) and v.ndim and v.numel():
                 print(v[0])
             else:
                 print(v)
         print()
-
