@@ -33,7 +33,7 @@ def compute_pnl(
 ) -> dict[str, torch.Tensor]:
     """
     Hedge 자산 수익과 거래비용을 고려하여 전체 PnL 계산.
-    
+
     Args:
         stock: Hedge 자산의 가격
         positions: Hedge 자산의 보유량
@@ -60,14 +60,18 @@ def compute_pnl(
     if not math.isfinite(cost_rate) or cost_rate < 0:
         raise ValueError("cost_rate must be finite and nonnegative")
 
-    price_changes = stock[:, 1:] - trade_prices     # 각 시차별 주가의 변화
-    hedge_gain = (positions * price_changes).sum(dim=1)     # 내가 가진 헤지 주식의 시점별 수익의 총합
+    price_changes = stock[:, 1:] - trade_prices  # 각 시차별 주가의 변화
+    hedge_gain = (positions * price_changes).sum(
+        dim=1
+    )  # 내가 가진 헤지 주식의 시점별 수익의 총합
 
     # 시점별 헤지 자산의 포지션 변화
     position_changes = torch.cat(
         (positions[:, :1], positions[:, 1:] - positions[:, :-1]), dim=1
     )
-    traded_notional = (trade_prices.abs() * position_changes.abs()).sum(dim=1)    # 각 시점별 거래대금 (가격 절댓값 * 보유량 변화 절댓값)
+    traded_notional = (trade_prices.abs() * position_changes.abs()).sum(
+        dim=1
+    )  # 각 시점별 거래대금 (가격 절댓값 * 보유량 변화 절댓값)
     if charge_closing_cost:
         traded_notional = traded_notional + stock[:, -1].abs() * positions[:, -1].abs()
     transaction_cost = cost_rate * traded_notional
@@ -80,7 +84,10 @@ def compute_pnl(
 
 
 def summarize_pnl(
-    net_pnl: torch.Tensor, transaction_cost: torch.Tensor, *, es_level: float = 0.95,
+    net_pnl: torch.Tensor,
+    transaction_cost: torch.Tensor,
+    *,
+    es_level: float = 0.95,
 ) -> tuple[float, float, float, float]:
     """Report mean P&L, its standard deviation, loss ES, and mean cost."""
     return (

@@ -27,7 +27,7 @@ def bs_delta_hedge(
     Returns:
         만기 전 각 구간의 주식 보유량. 가격이 (n_paths, n_steps + 1)이면
         보유량은 (n_paths, n_steps) 형태입니다.
-    
+
     """
     if stock.ndim != 2 or stock.shape[1] < 2 or variance.shape != stock.shape:
         raise ValueError("stock and variance must have matching path and time axes")
@@ -45,6 +45,7 @@ def bs_delta_hedge(
     total_variance = current_variance * remaining_time
     d1 = (spot.log() - math.log(strike) + 0.5 * total_variance) / total_variance.sqrt()
     return 0.5 * (1 + torch.erf(d1 / math.sqrt(2)))
+
 
 def no_trade_band_hedge(
     target_positions: torch.Tensor,
@@ -69,7 +70,9 @@ def no_trade_band_hedge(
             min=target - band_width,
             max=target + band_width,
         )
-        previous = torch.where(edge != previous, target, previous) if reset_to_delta else edge
+        previous = (
+            torch.where(edge != previous, target, previous) if reset_to_delta else edge
+        )
         positions[:, step] = previous
 
     return positions
