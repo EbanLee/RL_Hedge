@@ -70,10 +70,17 @@ def validate_market(data):
     if time.shape != (S.shape[1],):
         raise ValueError("Invalid maturity shape")
 
-    values = {name: data[name] for name in (
-        "stock", "variance", "variance_swap", "integrated_variance", "payoff",
-        "time_to_maturity",
-    )}
+    values = {
+        name: data[name]
+        for name in (
+            "stock",
+            "variance",
+            "variance_swap",
+            "integrated_variance",
+            "payoff",
+            "time_to_maturity",
+        )
+    }
     for name, parameter in data.get("params", {}).items():
         if parameter.shape != (S.shape[0],):
             raise ValueError(f"Invalid shape for Heston parameter {name}")
@@ -104,7 +111,11 @@ def market_premium(market, data_path, override=None, *, train_market=None):
         if metadata["split"] == "train":
             train_market = market
         elif train_market is None:
-            train_path = Path(data_path).parent.parent / "train" / f"market_{metadata['run_id']}.pt"
+            train_path = (
+                Path(data_path).parent.parent
+                / "train"
+                / f"market_{metadata['run_id']}.pt"
+            )
             if not train_path.is_file():
                 raise FileNotFoundError(
                     f"Missing matching training market at {train_path}. "
@@ -125,8 +136,17 @@ def sample_market(market, count, seed):
 
     generator = torch.Generator().manual_seed(seed)
     index = torch.randperm(len(market["stock"]), generator=generator)[:count]
-    path_keys = ("stock", "variance", "variance_swap", "integrated_variance", "payoff", "path_indices")
+    path_keys = (
+        "stock",
+        "variance",
+        "variance_swap",
+        "integrated_variance",
+        "payoff",
+        "path_indices",
+    )
     selected = {key: market[key][index] for key in path_keys if key in market}
     if "params" in market:
-        selected["params"] = {name: value[index] for name, value in market["params"].items()}
+        selected["params"] = {
+            name: value[index] for name, value in market["params"].items()
+        }
     return {**market, **selected}

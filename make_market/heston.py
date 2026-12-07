@@ -12,7 +12,6 @@ from tqdm import trange
 from functions.data_loader import validate_market
 from utils.file_utils import load_yaml, save_yaml
 
-
 HESTON_PARAMETERS = ("V0", "kappa", "theta", "xi", "rho")
 
 
@@ -56,7 +55,10 @@ def _validate_generation_config(market_config, dataset_config):
         value = market_config[name]
         if not _finite_number(value) or value <= 0:
             raise ValueError(f"market.{name} must be finite and positive")
-    for group, names in ((market_config, ("n_steps", "substeps")), (dataset_config, ("n_paths",))):
+    for group, names in (
+        (market_config, ("n_steps", "substeps")),
+        (dataset_config, ("n_paths",)),
+    ):
         for name in names:
             if type(group[name]) is not int or group[name] < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -96,6 +98,7 @@ def sample_heston_params(
 
     return params
 
+
 @torch.no_grad()
 def simulate_heston(
     market_config,
@@ -107,10 +110,7 @@ def simulate_heston(
 ):
     S0 = market_config["S0"]
 
-    T = (
-        market_config["maturity_days"]
-        / market_config["days_per_year"]
-    )
+    T = market_config["maturity_days"] / market_config["days_per_year"]
 
     n_steps = market_config["n_steps"]
     substeps = market_config["substeps"]
@@ -155,7 +155,9 @@ def simulate_heston(
     # Simulation
     steps = range(n_steps)
     if show_progress:
-        steps = trange(n_steps, desc="Heston simulation", unit="step", dynamic_ncols=True)
+        steps = trange(
+            n_steps, desc="Heston simulation", unit="step", dynamic_ncols=True
+        )
 
     for t in steps:
 
@@ -186,17 +188,10 @@ def simulate_heston(
             integrated_var = integrated_var + v * dt
 
             # Stock price
-            s = s * torch.exp(
-                -0.5 * v * dt
-                + sqrt_vdt * z_S
-            )
+            s = s * torch.exp(-0.5 * v * dt + sqrt_vdt * z_S)
 
             # Variance
-            v_raw = (
-                v_raw
-                + kappa * (theta - v) * dt
-                + xi * sqrt_vdt * z_V
-            )
+            v_raw = v_raw + kappa * (theta - v) * dt + xi * sqrt_vdt * z_V
 
         S[:, t + 1] = s
         V[:, t + 1] = v_raw.clamp(min=0)
@@ -208,17 +203,15 @@ def simulate_heston(
 
     return S, V, I
 
+
 def calculate_variance_swap(V, I, params, tau):
 
     kappa = params["kappa"].unsqueeze(1)
     theta = params["theta"].unsqueeze(1)
 
     # 미래 분산 예측하여 만기 손익 계산
-    expected_remaining_variance = (
-        theta * tau
-        + (V - theta)
-        / kappa
-        * (-torch.expm1(-kappa * tau))
+    expected_remaining_variance = theta * tau + (V - theta) / kappa * (
+        -torch.expm1(-kappa * tau)
     )
 
     return I + expected_remaining_variance
@@ -233,7 +226,7 @@ def generate_market(config, *, show_progress=False):
     """
     Heston 모형으로 시장 경로와 콜옵션 만기 지급액을 생성합니다.
 
-    경로별 주가, 순간분산, 누적분산을 시뮬레이션합니다. 
+    경로별 주가, 순간분산, 누적분산을 시뮬레이션합니다.
     각 관측 시점의 누적분산과 예상 잔여분산을 더해 분산스왑의 모형 가격을 계산합니다.
 
     Args:
@@ -245,14 +238,14 @@ def generate_market(config, *, show_progress=False):
 
     Returns:
         tuple[dict, dict]: (market, metadata) 튜플
-            - market: 
+            - market:
                 - stock, variance, integrated_variance, variance_swap은 각각 (n_paths, n_steps + 1) 형태의 텐서
                 - payoff는 경로당 하나이며, 잔존 경로당 하나이며, time_to_maturity는 모든 경로에 공통인 연 단위 벡터
                 - params에는 경로별 Heston 모수
-            - metadata: 
+            - metadata:
                 - 입력 설정의 복사본, 실제 사용한 시드, 경로 수, 실행 장치, 자료형, PyTorch 버전, 시뮬레이션 방법, 생성 시각, 스키마 버전
                 - ⭐ 시장 생성 모수 확인 및 사용할 데이터 ID 지정용
-"""
+    """
 
     device = DEVICE
 
@@ -304,10 +297,7 @@ def generate_market(config, *, show_progress=False):
     if show_progress:
         print("[3/5] Calculating variance swap prices and option payoffs", flush=True)
 
-    T = (
-        market_config["maturity_days"]
-        / market_config["days_per_year"]
-    )
+    T = market_config["maturity_days"] / market_config["days_per_year"]
 
     time = torch.linspace(
         0,
@@ -388,24 +378,14 @@ def split_market(market, train_ratio, seed):
 
         return {
             "stock": market["stock"][indices],
-
             "variance": market["variance"][indices],
-
-            "integrated_variance":
-                market["integrated_variance"][indices],
-
-            "variance_swap":
-                market["variance_swap"][indices],
-
+            "integrated_variance": market["integrated_variance"][indices],
+            "variance_swap": market["variance_swap"][indices],
             "payoff": market["payoff"][indices],
-
             "params": {
-                name: values[indices]
-                for name, values in market["params"].items()
+                name: values[indices] for name, values in market["params"].items()
             },
-
             "time_to_maturity": market["time_to_maturity"],
-
             "path_indices": indices,
         }
 
@@ -418,10 +398,7 @@ def to_cpu(data):
         return data.detach().cpu()
 
     if isinstance(data, dict):
-        return {
-            key: to_cpu(value)
-            for key, value in data.items()
-        }
+        return {key: to_cpu(value) for key, value in data.items()}
 
     return data
 
@@ -472,9 +449,7 @@ def save_dataset(train, test, metadata, data_dir):
         )
 
         print(
-            f"{split.upper()}: "
-            f"{len(dataset['stock']):,} paths "
-            f"-> {save_path}"
+            f"{split.upper()}: " f"{len(dataset['stock']):,} paths " f"-> {save_path}"
         )
 
     # Save readable generation metadata
@@ -518,7 +493,9 @@ if __name__ == "__main__":
         train=train,
         test=test,
         metadata=metadata,
-        data_dir=os.path.join(BASE_DIR, config["dataset"]["data_dir"], config["heston"]["mode"]),
+        data_dir=os.path.join(
+            BASE_DIR, config["dataset"]["data_dir"], config["heston"]["mode"]
+        ),
     )
 
     print(f"\nCompleted: {run_id}")

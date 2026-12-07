@@ -9,7 +9,6 @@ from tqdm import tqdm
 
 from functions.pnl import expected_shortfall
 
-
 OBJECTIVE_LOSS_KEY = "Objective loss"
 INITIAL_PRICE_RATIO = "initial_price_ratio"
 INITIAL_SQRT_PRICE_RATIO = "initial_sqrt_price_ratio"
@@ -53,7 +52,9 @@ class HedgeEnv:
         """Convert a batch of policy outputs to the units of self.prices."""
         if self.swap_unit_scale is None:
             return actions
-        return torch.stack((actions[:, 0], actions[:, 1] * self.swap_unit_scale), dim=-1)
+        return torch.stack(
+            (actions[:, 0], actions[:, 1] * self.swap_unit_scale), dim=-1
+        )
 
     def step(self, action):
         self.t += 1
@@ -84,6 +85,7 @@ class ResBlock(nn.Module):
     """
     입력 값들의 특징을 뽑아주는 Block
     """
+
     def __init__(self, hidden_dim, drop_rate):
         super().__init__()
 
@@ -103,9 +105,10 @@ class FFNNBlock(nn.Module):
     """
     벡터로 변환된 입력 특징들을 각 output에 따른 특징으로 변환하는 Block
     """
+
     def __init__(self, hidden_dim, head_dim=None):
         super().__init__()
-        head_dim = head_dim if head_dim is not None else hidden_dim*4
+        head_dim = head_dim if head_dim is not None else hidden_dim * 4
 
         self.LN = nn.LayerNorm(hidden_dim)
         self.linear1 = nn.Linear(hidden_dim, head_dim)
@@ -118,11 +121,16 @@ class FFNNBlock(nn.Module):
         return residual_result
 
 
-
 class Agent(nn.Module):
     def __init__(
-        self, input_dim: int, hidden_dim: int = 32, block_num=2, drop_rate=0.1,
-        *, stock_head_dim: int | None = None, swap_head_dim: int | None = None,
+        self,
+        input_dim: int,
+        hidden_dim: int = 32,
+        block_num=2,
+        drop_rate=0.1,
+        *,
+        stock_head_dim: int | None = None,
+        swap_head_dim: int | None = None,
     ):
         super().__init__()
 
@@ -150,11 +158,10 @@ class Agent(nn.Module):
         )
 
         self.mlp_block = nn.Sequential(
-                    self.linear1,
-                    self.activation_fn,
-                    *self.res_blocks,
-                )
-
+            self.linear1,
+            self.activation_fn,
+            *self.res_blocks,
+        )
 
     def forward(self, market_features, holdings):
         """
@@ -163,7 +170,7 @@ class Agent(nn.Module):
 
         inputs = torch.cat((market_features, holdings), dim=-1)  # [B, 6]
         mlp_output = self.mlp_block(inputs)
-        
+
         # total_output = self.total_haed(mlp_output)      # hedge자산 2개의 수량 한번에 출력
 
         stock_quantity = self.stock_head(mlp_output)
@@ -193,13 +200,17 @@ def build_dataset(market: dict, swap_notional: float | str = 1) -> TensorDataset
     if swap_notional in PATHWISE_SWAP_SCALES:
         initial_swap = swap[:, 0]
         denominator = (
-            initial_swap.sqrt() if swap_notional == INITIAL_SQRT_PRICE_RATIO else initial_swap
+            initial_swap.sqrt()
+            if swap_notional == INITIAL_SQRT_PRICE_RATIO
+            else initial_swap
         )
         swap_unit_scale = stock[:, 0] / denominator
         valid_scale = (initial_swap > 0) & initial_swap.isfinite()
         valid_scale = valid_scale & (swap_unit_scale > 0) & swap_unit_scale.isfinite()
         if not valid_scale.all():
-            raise ValueError(f"{swap_notional} requires positive finite initial prices and ratios.")
+            raise ValueError(
+                f"{swap_notional} requires positive finite initial prices and ratios."
+            )
     else:
         swap = swap * swap_notional
     strike = market["metadata"]["config"]["market"]["K"]
@@ -249,13 +260,15 @@ def train(
     mean_loss_weight: float = 0.0,
     scheduler=None,
     update_offset: int = 0,
-    on_log_step: Callable[[int, float], None] | None = None
+    on_log_step: Callable[[int, float], None] | None = None,
 ) -> float:
     """Train for one epoch and report the objective loss used for each update."""
     policy.train()
     batch_losses = []
 
-    for batch_index, batch in enumerate(tqdm(loader, desc="Iteraion", position=1, leave=False), start=1):
+    for batch_index, batch in enumerate(
+        tqdm(loader, desc="Iteraion", position=1, leave=False), start=1
+    ):
         batch = [tensor.to(device) for tensor in batch]
         optimizer.zero_grad()
 
@@ -270,7 +283,7 @@ def train(
 
         loss.backward()
         optimizer.step()
-        
+
         if scheduler is not None:
             scheduler.step()
 
@@ -328,7 +341,9 @@ def evaluate(
     def record_action(*observation):
         action = policy(*observation)
         executed = env.executed_holdings(action)
-        recorded_actions.append(executed if hedge_effect is not None else executed[:paths_to_record])
+        recorded_actions.append(
+            executed if hedge_effect is not None else executed[:paths_to_record]
+        )
         return action
 
     with torch.no_grad():
@@ -352,7 +367,11 @@ def evaluate(
                     paths_to_record -= len(sampled)
                 if hedge_effect is not None:
                     alternative_pnl = _pnl_with_hedges_removed(
-                        actions, batch[1], env.cost_per_unit, batch_pnl, premium - batch[2],
+                        actions,
+                        batch[1],
+                        env.cost_per_unit,
+                        batch_pnl,
+                        premium - batch[2],
                     )
                     pnl_with_hedges_removed.append(alternative_pnl.cpu())
 
@@ -371,9 +390,13 @@ def evaluate(
         alternative_es = expected_shortfall(alternative_losses, es_level)
         without_stock, without_swap, without_both = alternative_es.tolist()
         alternative_loss = _objective_loss(
-            alternative_es, alternative_losses.mean(dim=0), mean_loss_weight,
+            alternative_es,
+            alternative_losses.mean(dim=0),
+            mean_loss_weight,
         )
-        loss_without_stock, loss_without_swap, loss_without_both = alternative_loss.tolist()
+        loss_without_stock, loss_without_swap, loss_without_both = (
+            alternative_loss.tolist()
+        )
         hedge_effect.update(
             es_with_both=loss_es,
             es_without_stock=without_stock,

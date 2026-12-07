@@ -9,13 +9,9 @@ ROOT_DIR = os.path.dirname(__file__)
 DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "random")
 RUN_ID = "20261202_142217_de357ab2"
 
-train_path = (
-    os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")
-)
+train_path = os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")
 
-test_path = (
-    os.path.join(DATA_PATH, "test", f"market_{RUN_ID}.pt")
-)
+test_path = os.path.join(DATA_PATH, "test", f"market_{RUN_ID}.pt")
 
 train = load_market(train_path, "train")
 test = load_market(test_path, "test")
@@ -51,17 +47,22 @@ print("Variance swap:", A.shape)
 print("Payoff:", payoff.shape)
 
 
-print(f"\n\n==================================== [전체 Train 데이터] ====================================\n\n")
+print(
+    f"\n\n==================================== [전체 Train 데이터] ====================================\n\n"
+)
 
 
 for key, value in train.items():
     if isinstance(value, torch.Tensor):
         print(f"{key} - {value.shape}, {value.dtype}")
     elif isinstance(value, dict):
-        print(f"{key} - ", {
-            k: v.shape if isinstance(v, torch.Tensor) else type(v).__name__
-            for k, v in value.items()
-        })
+        print(
+            f"{key} - ",
+            {
+                k: v.shape if isinstance(v, torch.Tensor) else type(v).__name__
+                for k, v in value.items()
+            },
+        )
 
 print("\n================================================\n")
 
@@ -78,4 +79,3 @@ for key, value in train.items():
             else:
                 print(v)
         print()
-

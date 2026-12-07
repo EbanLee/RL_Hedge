@@ -31,20 +31,30 @@ class _HestonQuotes:
         )
         self.spot = ql.SimpleQuote(strike)
         process = ql.HestonProcess(
-            zero_curve, zero_curve, ql.QuoteHandle(self.spot),
-            0.04, 1.0, 0.04, 2.0, -0.7,
+            zero_curve,
+            zero_curve,
+            ql.QuoteHandle(self.spot),
+            0.04,
+            1.0,
+            0.04,
+            2.0,
+            -0.7,
         )
         self.model = ql.HestonModel(process)
         self.current_params = None
         analytic = ql.AnalyticHestonEngine
         integration = ql.AnalyticHestonEngine_Integration
         self.engine = analytic(
-            self.model, analytic.AngledContour,
-            integration.gaussLobatto(1e-10, 1e-10, 20000), 1e-12,
+            self.model,
+            analytic.AngledContour,
+            integration.gaussLobatto(1e-10, 1e-10, 20000),
+            1e-12,
         )
         self.fallback = analytic(
-            self.model, analytic.AngledContour,
-            integration.gaussKronrod(1e-10, 100000), 1e-12,
+            self.model,
+            analytic.AngledContour,
+            integration.gaussKronrod(1e-10, 100000),
+            1e-12,
         )
         self.options = {}
         for days in range(1, n_steps + 1):
@@ -91,7 +101,9 @@ class _HestonQuotes:
             self._set_variance(dynamics, variance + variance_bump)
             price_up = option.NPV()
             self._set_variance(dynamics, variance + 2 * variance_bump)
-            variance_greek = (4 * price_up - 3 * base - option.NPV()) / (2 * variance_bump)
+            variance_greek = (4 * price_up - 3 * base - option.NPV()) / (
+                2 * variance_bump
+            )
         else:
             self._set_variance(dynamics, variance + variance_bump)
             price_up = option.NPV()
@@ -106,13 +118,18 @@ def _quote_chunk(batch):
     quotes = _HestonQuotes(strike, n_steps)
     all_deltas = []
     all_variance_greeks = []
-    for spot_path, variance_path, (theta, kappa, xi, rho) in zip(spots, variances, parameters):
+    for spot_path, variance_path, (theta, kappa, xi, rho) in zip(
+        spots, variances, parameters
+    ):
         dynamics = (time_scale * theta, time_scale * kappa, time_scale * xi, rho)
         deltas = []
         variance_greeks = []
         for step, (spot, variance) in enumerate(zip(spot_path, variance_path)):
             delta, variance_greek = quotes.greeks(
-                spot, time_scale * variance, n_steps - step, dynamics,
+                spot,
+                time_scale * variance,
+                n_steps - step,
+                dynamics,
             )
             deltas.append(delta)
             variance_greeks.append(time_scale * variance_greek)
@@ -140,20 +157,26 @@ def heston_holdings(market, *, workers=1):
     batches = [
         (s.tolist(), v.tolist(), params.tolist(), float(config["K"]), time_scale)
         for s, v, params in zip(
-            stock.chunk(worker_count), variance.chunk(worker_count), parameters.chunk(worker_count)
+            stock.chunk(worker_count),
+            variance.chunk(worker_count),
+            parameters.chunk(worker_count),
         )
     ]
     if worker_count == 1:
         results = [_quote_chunk(batches[0])]
     else:
-        with ProcessPoolExecutor(max_workers=worker_count, mp_context=get_context("spawn")) as pool:
+        with ProcessPoolExecutor(
+            max_workers=worker_count, mp_context=get_context("spawn")
+        ) as pool:
             results = list(pool.map(_quote_chunk, batches))
 
     delta = torch.tensor(
-        [value for job in results for value in job[0]], dtype=stock.dtype,
+        [value for job in results for value in job[0]],
+        dtype=stock.dtype,
     ).reshape_as(stock)
     variance_greek = torch.tensor(
-        [value for job in results for value in job[1]], dtype=stock.dtype,
+        [value for job in results for value in job[1]],
+        dtype=stock.dtype,
     ).reshape_as(stock)
     _, kappa, xi, rho = parameters.T.unsqueeze(-1)
     swap_sensitivity = -torch.expm1(-kappa * time[:-1]) / kappa
