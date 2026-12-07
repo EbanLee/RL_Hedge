@@ -223,8 +223,8 @@ def _fit_model(
     save_current_report()
 
     # train 루프
-    for epo in tqdm(range(1, epoch + 1), desc="Progress"):
-        tqdm.write(f"Epoch: {epo}\n")
+    for epo in tqdm(range(1, epoch + 1), desc="Progress Epoch", position=0):
+        tqdm.write(f"Epoch: {epo}")
         saved_during_epoch = False
         start_lr = optimizer.param_groups[0]["lr"]
 

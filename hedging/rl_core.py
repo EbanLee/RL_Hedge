@@ -117,7 +117,7 @@ class Agent(nn.Module):
         self.res_blocks = [ResBlock(hidden_dim, drop_rate) for _ in range(block_num)]
 
         # 한번에 2가지 헤지 수량 다 출력
-        self.total_haed = nn.Sequential(nn.Linear(hidden_dim, 2), self.soft_plus)
+        # self.total_haed = nn.Sequential(nn.Linear(hidden_dim, 2), self.soft_plus)
 
         # 2가지 헤지 수량 신경망 분리
         self.stock_head = nn.Sequential(FFNNBlock(hidden_dim), nn.Linear(hidden_dim, 1), self.soft_plus)
@@ -139,6 +139,7 @@ class Agent(nn.Module):
         mlp_output = self.mlp_block(inputs)
         
         # total_output = self.total_haed(mlp_output)      # hedge자산 2개의 수량 한번에 출력
+
         stock_quantity = self.stock_head(mlp_output)
         swap_quantity = self.swap_head(mlp_output)
         total_output = torch.cat((stock_quantity, swap_quantity), dim=-1)
@@ -211,7 +212,7 @@ def train(
     policy.train()
     batch_losses = []
 
-    for batch_index, batch in enumerate(loader, start=1):
+    for batch_index, batch in tqdm(enumerate(loader, start=1), desc="Iteraion", position=1, leave=False):
         batch = [tensor.to(device) for tensor in batch]
         optimizer.zero_grad()
 
