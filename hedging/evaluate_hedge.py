@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from yaml import YAMLError
 
-from functions.data_loader import load_market, market_premium, sample_market
+from functions.data_loader import MARKET_MODES, load_market, market_premium, sample_market
 from functions.pnl import compute_pnl, summarize_pnl, validate_es_level
 from hedging.baselines import bs_positions, no_hedge, no_trade_band_hedge
 from hedging.variance_hedge import fit_swap_weights, swap_basis_gains, swap_features
@@ -54,8 +54,97 @@ def evaluation_fee_rates(stock_rates, swap_rates):
         yield stock_rate, swap_rates if swap_rates is not None else (stock_rate,)
 
 
-def print_combined_comparison(market, train, premium, args, heston):
+def _checkpoint_path(run_folder):
+    models_dir = REPO_ROOT / "models" / "rl_hedge"
+    candidates = [models_dir / run_folder / "best.pt"]
+    if len(run_folder.parts) == 1:
+        candidates.extend(
+            models_dir / mode / run_folder / "best.pt" for mode in (*MARKET_MODES, "unknown")
+        )
+    matches = [path for path in candidates if path.is_file()]
+    if not matches:
+        raise FileNotFoundError(f"No best.pt found for {run_folder} under {models_dir}.")
+    if len(matches) > 1:
+        choices = ", ".join(str(path.parent.relative_to(models_dir)) for path in matches)
+        raise ValueError(f"Multiple runs match {run_folder}. Specify --checkpoint as one of: {choices}.")
+    return matches[0]
+
+
+def _restore_rl_policy(weights, device):
+    from torch import nn
+    from hedging.rl_core import Agent, ResBlock
+
+    if "swap_action_scale" in weights:
+        raise ValueError("This checkpoint requires swap_action_scale support in the RL agent.")
+    hidden_dim, input_dim = weights["linear1.weight"].shape
+    split_head = "mlp_block.0.weight" in weights
+    prefix = "mlp_block." if split_head else "net."
+    block_num = sum(name.startswith(prefix) and name.endswith(".LN.weight") for name in weights)
+
+    if split_head:
+        policy = Agent(
+            input_dim=input_dim, hidden_dim=hidden_dim, block_num=block_num,
+            stock_head_dim=weights["stock_head.0.linear1.weight"].shape[0],
+            swap_head_dim=weights["swap_head.0.linear1.weight"].shape[0],
+        )
+        policy.load_state_dict(weights)
+        return policy.to(device).eval()
+
+    blocks = [ResBlock(hidden_dim, drop_rate=None) for _ in range(block_num)]
+    net = nn.Sequential(
+        nn.Linear(input_dim, hidden_dim), nn.LeakyReLU(), *blocks,
+        nn.Linear(hidden_dim, 2), nn.Softplus(),
+    )
+    net.load_state_dict({
+        name.removeprefix(prefix): value
+        for name, value in weights.items() if name.startswith(prefix)
+    })
+    net.to(device).eval()
+    return lambda features, holdings: net(torch.cat((features, holdings), dim=-1))
+
+
+@torch.inference_mode()
+def load_rl_positions(market, run_folder):
+    from hedging.rl_core import (
+        PATHWISE_SWAP_SCALES, HedgeEnv, build_dataset, rollout, swap_report_multiplier,
+    )
+
+    path = _checkpoint_path(run_folder)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    swap_notional = checkpoint.get("swap_notional")
+    if swap_notional is None:
+        market_config = checkpoint.get("train_config", {}).get("market", {})
+        swap_notional = market_config.get("swap_notation_price")
+    if swap_notional is None:
+        config = load_yaml(REPO_ROOT / "hedging/configs/RL_hedge.yaml")
+        swap_notional = config["market"]["swap_notation_price"]
+        if swap_notional in PATHWISE_SWAP_SCALES:
+            raise ValueError("Set swap_notation_price to this checkpoint's original numeric scale.")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    policy = _restore_rl_policy(checkpoint["policy_state_dict"], device)
+    env = HedgeEnv(checkpoint["stock_cost_rate"], checkpoint["swap_cost_rate"])
+    tensors = build_dataset(market, swap_notional).tensors
+    holdings = []
+
+    def record_action(features, previous_holdings):
+        action = policy(features, previous_holdings)
+        holdings.append(env.executed_holdings(action))
+        return action
+
+    chunks = []
+    for batch in zip(*(tensor.split(4096) for tensor in tensors), strict=True):
+        rollout(env, record_action, [tensor.to(device) for tensor in batch])
+        chunks.append(torch.stack(holdings, dim=1).cpu())
+        holdings.clear()
+    positions = torch.cat(chunks)
+    return positions[..., 0], positions[..., 1] * swap_report_multiplier(swap_notional)
+
+
+def print_combined_comparison(market, train, premium, args, heston, *, rl_positions=None):
     stocks = list(stock_candidates(market, args, heston))
+    if rl_positions is not None:
+        stocks.append(("RL", "RL stock", rl_positions[0]))
     model_swaps = []
     if heston is not None:
         model_swaps = [
@@ -94,19 +183,23 @@ def print_combined_comparison(market, train, premium, args, heston):
             )
             net_stock = stock_pnl["net_pnl"]
             stock_cost = stock_pnl["transaction_cost"]
-            base_name = "No Hedge" if policy == "No stock" else name
-            amounts = (
-                *summarize_pnl(net_stock, stock_cost, es_level=args.es_level),
-                stock_cost.mean().item(), 0.0,
-            )
-            print(
-                f"{base_name:<{stock_width}} {'None':<{swap_width}} "
-                f"{stock_rate:>10.3%} {'-':>10}  "
-                f"{format_metrics(amounts, premium, metric_width)}".rstrip()
-            )
 
-            # MinVar stock sizing already projects unhedged variance risk onto stock.
-            swaps = [] if policy == "Heston MinVar" else list(model_swaps)
+            if policy == "RL":
+                swaps = [("RL swap", rl_positions[1])]
+            else:
+                base_name = "No Hedge" if policy == "No stock" else name
+                amounts = (
+                    *summarize_pnl(net_stock, stock_cost, es_level=args.es_level),
+                    stock_cost.mean().item(), 0.0,
+                )
+                print(
+                    f"{base_name:<{stock_width}} {'None':<{swap_width}} "
+                    f"{stock_rate:>10.3%} {'-':>10}  "
+                    f"{format_metrics(amounts, premium, metric_width)}".rstrip()
+                )
+                # MinVar stock sizing already projects unhedged variance risk onto stock.
+                swaps = [] if policy == "Heston MinVar" else list(model_swaps)
+
             if name in train_positions:
                 train_stock = compute_pnl(
                     train["stock"], train_positions[name], train["payoff"],
@@ -199,8 +292,10 @@ def validate_config(args: Namespace) -> None:
     validate_evaluation_terms(args.premium, args.cost_rates, args.swap_cost_rates)
     for name in ("band_widths", "swap_band_widths"):
         _validate_nonnegative_list(name, getattr(args, name), allow_empty=True)
-    if args.swap_cost_rates is not None and not (args.with_heston or args.with_variance):
-        raise ValueError("swap_cost_rates requires Heston or OLS hedging")
+    if args.swap_cost_rates is not None and not (
+        args.with_heston or args.with_variance or getattr(args, "checkpoint", None)
+    ):
+        raise ValueError("swap_cost_rates requires Heston, OLS, or --checkpoint")
 
 
 def load_evaluation_args() -> Namespace:
@@ -213,13 +308,17 @@ def load_evaluation_args() -> Namespace:
         "--all-paths", action="store_true",
         help="Evaluate every path in the selected split.",
     )
+    parser.add_argument(
+        "--checkpoint", type=Path,
+        help="Include an RL run under models/rl_hedge (e.g. fixed/my_run).",
+    )
     cli = parser.parse_args()
 
     try:
         settings = load_evaluation_settings(cli.config)
         if cli.all_paths:
             settings["max_paths"] = None
-        args = Namespace(**settings)
+        args = Namespace(**settings, checkpoint=cli.checkpoint)
         validate_config(args)
     except AttributeError as error:
         parser.error(f"Missing evaluation setting: {error.name}")
@@ -249,7 +348,15 @@ def main() -> None:
 
     print(f"Run {args.run_id} | {args.split} | {len(stock):,} paths | K={strike:g}")
     print(f"Premium per option {premium:.6f}")
-    if args.with_heston or args.with_variance or args.band_rule != "edge":
+    rl_positions = None
+    if args.checkpoint is not None:
+        try:
+            rl_positions = load_rl_positions(market, args.checkpoint)
+        except (OSError, ValueError) as error:
+            raise SystemExit(str(error)) from error
+        print(f"RL model {args.checkpoint}")
+
+    if rl_positions is not None or args.with_heston or args.with_variance or args.band_rule != "edge":
         print("Fees use asset trade value. Percentages in parentheses use the option premium.")
         if args.with_variance:
             print(f"OLS swap quantities fitted on {len(train['stock']):,} training paths.")
@@ -259,7 +366,7 @@ def main() -> None:
 
             print(f"Computing Heston model holdings with up to {args.workers} CPU processes.", flush=True)
             heston = heston_holdings(market, workers=args.workers)
-        print_combined_comparison(market, train, premium, args, heston)
+        print_combined_comparison(market, train, premium, args, heston, rl_positions=rl_positions)
         return
 
     print("Cost Rate uses stock trade value. Percentages in parentheses use the option premium.")
