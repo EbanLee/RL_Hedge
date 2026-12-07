@@ -6,8 +6,8 @@ from torch.utils.data import TensorDataset, DataLoader
 from functions.data_loader import load_market
 
 ROOT_DIR = os.path.dirname(__file__)
-DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "fixed")
-RUN_ID = "20261204_103901_0d4f1ebf"
+DATA_PATH = os.path.join(ROOT_DIR, "data/heston", "random")
+RUN_ID = "20261202_142217_de357ab2"
 
 train_path = (
     os.path.join(DATA_PATH, "train", f"market_{RUN_ID}.pt")
@@ -73,7 +73,7 @@ for key, value in train.items():
     elif isinstance(value, dict):
         for k, v in value.items():
             print(f"{k} - ", end="")
-            if isinstance(value, torch.Tensor):
+            if isinstance(v, torch.Tensor) and v.ndim and v.numel():
                 print(v[0])
             else:
                 print(v)

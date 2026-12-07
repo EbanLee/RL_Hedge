@@ -3,11 +3,12 @@ data_dir: data/heston/fixed
 split: test
 max_paths: 10000  # 사용할 경로 수, Null이면 전체
 sample_seed: 1997
-workers: 4
+workers: 2
 
 cost_rates: [0.0005, 0.001]    # 주식 거래 수수료율 (충격, 호가 스프레드 반영해 높게 잡음)
 swap_cost_rates: null   # 분산스왑 거래비용률, Null이면 주식과 같은 값 사용
-premium: null   # null이면 학습 경로의 평균 만기 지급액을 사용
+premium: null   # null이면 평가 시장과 짝인 학습 경로의 평균 만기 지급액
+es_level: 0.95  # evaluate와 diagnose가 공유하는 평가 ES 수준
 
 with_heston: true   # Heston 주식 델타, 주식 단독 최소분산 델타, Heston 스왑을 비교표에 추가
 with_variance: false   # 학습 경로로 계수를 추정하는 OLS 스왑 전략을 추가

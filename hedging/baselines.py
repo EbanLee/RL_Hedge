@@ -73,3 +73,11 @@ def no_trade_band_hedge(
         positions[:, step] = previous
 
     return positions
+
+
+def bs_positions(market):
+    stock = market["stock"]
+    strike = market["metadata"]["config"]["market"]["K"]
+    return bs_delta_hedge(
+        stock, market["variance"], market["time_to_maturity"], strike=strike
+    )

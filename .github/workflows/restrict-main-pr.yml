@@ -10,10 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check if source branch is develop
+        env:
+          SOURCE_BRANCH: ${{ github.head_ref }}
         run: |
-          if [ "${{ github.head_ref }}" != "develop" ]; then
+          if [ "$SOURCE_BRANCH" != "develop" ]; then
             echo "Error: Only 'develop' branch can be merged into 'main'."
-            echo "Current source branch: ${{ github.head_ref }}"
+            printf 'Current source branch: %s\n' "$SOURCE_BRANCH"
             exit 1
           fi
           echo "Source branch is 'develop'. Merge is allowed."

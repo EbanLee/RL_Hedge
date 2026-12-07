@@ -1,4 +1,5 @@
 import torch
+import math
 import secrets
 import os
 
@@ -8,7 +9,61 @@ from uuid import uuid4
 from copy import deepcopy
 from tqdm import trange
 
+from functions.data_loader import validate_market
 from utils.file_utils import load_yaml, save_yaml
+
+
+HESTON_PARAMETERS = ("V0", "kappa", "theta", "xi", "rho")
+
+
+def _finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _heston_bounds(heston_config):
+    mode = heston_config["mode"]
+    if mode not in ("fixed", "random"):
+        raise ValueError(f"Unknown Heston mode: {mode}")
+    settings = heston_config["fixed" if mode == "fixed" else "ranges"]
+    if not isinstance(settings, dict) or settings.keys() != set(HESTON_PARAMETERS):
+        raise ValueError(f"Heston {mode} requires {', '.join(HESTON_PARAMETERS)}")
+
+    bounds = {}
+    for name in HESTON_PARAMETERS:
+        value = settings[name]
+        if mode == "random":
+            if not isinstance(value, (list, tuple)) or len(value) != 2:
+                raise ValueError(f"Heston {name} range must contain two values")
+            low, high = value
+        else:
+            low = high = value
+        if not _finite_number(low) or not _finite_number(high) or low > high:
+            raise ValueError(f"Heston {name} bounds must be finite and ordered")
+        if name == "rho":
+            valid = -1 <= low <= high <= 1
+        elif name == "kappa":
+            valid = low > 0
+        else:
+            valid = low >= 0
+        if not valid:
+            raise ValueError(f"Invalid Heston {name} bounds: {low}, {high}")
+        bounds[name] = (low, high)
+    return bounds
+
+
+def _validate_generation_config(market_config, dataset_config):
+    for name in ("S0", "K", "maturity_days", "days_per_year"):
+        value = market_config[name]
+        if not _finite_number(value) or value <= 0:
+            raise ValueError(f"market.{name} must be finite and positive")
+    for group, names in ((market_config, ("n_steps", "substeps")), (dataset_config, ("n_paths",))):
+        for name in names:
+            if type(group[name]) is not int or group[name] < 1:
+                raise ValueError(f"{name} must be a positive integer")
+    for name in ("seed", "split_seed"):
+        seed = dataset_config.get(name)
+        if seed is not None and (type(seed) is not int or not -(2**63) <= seed < 2**64):
+            raise ValueError(f"dataset.{name} must be a valid PyTorch seed or null")
 
 
 def sample_heston_params(
@@ -21,29 +76,23 @@ def sample_heston_params(
 
     params = {}
 
-    for name, value in heston_config["fixed"].items():
+    for name, (low, high) in _heston_bounds(heston_config).items():
 
         if mode == "fixed":
 
             params[name] = torch.full(
                 (n_paths,),
-                value,
+                low,
                 dtype=torch.float32,
                 device=device,
             )
 
-        elif mode == "random":
-
-            low, high = heston_config["ranges"][name]
-
+        else:
             params[name] = low + (high - low) * torch.rand(
                 n_paths,
                 generator=generator,
                 device=device,
             )
-
-        else:
-            raise ValueError(f"Unknown mode: {mode}")
 
     return params
 
@@ -210,6 +259,7 @@ def generate_market(config, *, show_progress=False):
     market_config = config["market"]
     heston_config = config["heston"]
     dataset_config = config["dataset"]
+    _validate_generation_config(market_config, dataset_config)
 
     n_paths = dataset_config["n_paths"]
 
@@ -311,7 +361,7 @@ def generate_market(config, *, show_progress=False):
 
 def split_market(market, train_ratio, seed):
 
-    if not 0 < train_ratio < 1:
+    if not _finite_number(train_ratio) or not 0 < train_ratio < 1:
         raise ValueError("train_ratio must be between 0 and 1")
 
     n_paths = market["stock"].shape[0]
@@ -379,6 +429,8 @@ def to_cpu(data):
 def save_dataset(train, test, metadata, data_dir):
 
     data_dir = Path(data_dir)
+    validate_market(train)
+    validate_market(test)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -387,6 +439,7 @@ def save_dataset(train, test, metadata, data_dir):
     metadata = deepcopy(metadata)
 
     metadata["run_id"] = run_id
+    metadata["train_premium"] = train["payoff"].mean().item()
 
     metadata["split_sizes"] = {
         "train": len(train["stock"]),
@@ -445,7 +498,9 @@ if __name__ == "__main__":
     market, metadata = generate_market(config, show_progress=True)
 
     # Split seed
-    split_seed = secrets.randbits(63)
+    split_seed = config["dataset"].get("split_seed")
+    if split_seed is None:
+        split_seed = (metadata["seed"] + 1) % (2**64)
 
     metadata["split_seed"] = split_seed
 
