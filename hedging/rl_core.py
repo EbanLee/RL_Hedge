@@ -212,7 +212,7 @@ def train(
     policy.train()
     batch_losses = []
 
-    for batch_index, batch in tqdm(enumerate(loader, start=1), desc="Iteraion", position=1, leave=False):
+    for batch_index, batch in enumerate(tqdm(loader, desc="Iteraion", position=1, leave=False), start=1):
         batch = [tensor.to(device) for tensor in batch]
         optimizer.zero_grad()
 
