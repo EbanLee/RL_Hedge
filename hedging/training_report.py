@@ -8,7 +8,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
-from hedging.rl_core import OBJECTIVE_LOSS_KEY
+from hedging.rl_core import OBJECTIVE_LOSS_KEY, swap_report_multiplier
 
 
 ASSETS = ("stock", "swap")
@@ -26,7 +26,7 @@ def _quantiles(holdings):
 
 
 def _holding_columns(bands, swap_notional):
-    unit_scales = (1.0, swap_notional)
+    unit_scales = (1.0, swap_report_multiplier(swap_notional))
     columns = {
         f"{asset}_p{percentile}": bands[p, a].item() * unit_scales[a]
         for a, asset in enumerate(ASSETS)
@@ -166,16 +166,17 @@ def save_training_report(
             [row.get("validation_loss", row["validation_es"]) for row in history],
             marker="s", s=18, color="#a15329", zorder=3, label="Epoch end",
         )
-    percent_per_currency_unit = 100 / initial_stock_price
-    valid_percent_axis = valid_axis.secondary_yaxis(
-        "right",
-        functions=(
-            lambda value: value * percent_per_currency_unit,
-            lambda percent: percent / percent_per_currency_unit,
-        ),
-    )
-    valid_percent_axis.set_ylabel("Loss (% of initial stock price)")
-    valid_percent_axis.yaxis.set_major_formatter(PercentFormatter(xmax=100))
+    if initial_stock_price is not None:
+        percent_per_currency_unit = 100 / initial_stock_price
+        valid_percent_axis = valid_axis.secondary_yaxis(
+            "right",
+            functions=(
+                lambda value: value * percent_per_currency_unit,
+                lambda percent: percent / percent_per_currency_unit,
+            ),
+        )
+        valid_percent_axis.set_ylabel("Loss (% of initial stock price)")
+        valid_percent_axis.yaxis.set_major_formatter(PercentFormatter(xmax=100))
     for asset, quantity_axis in zip(ASSETS, holdings_axes):
         _plot_holdings(quantity_axis, diagnostic_x, diagnostic_rows, asset)
         quantity_axis.set_title(f"Validation {asset} holdings across paths and steps")
@@ -260,7 +261,14 @@ def save_step_holdings(run_dir, step_history):
     _save_figure(figure, run_dir / "holdings_by_step.png")
 
 
-def _plot_test_effect(axis, es_key, hedge_effect):
+def _test_loss_label(loss, initial_stock_price, *, decimals=6):
+    label = f"{loss:.{decimals}f}"
+    if initial_stock_price is not None:
+        label += f" ({loss / initial_stock_price:.4%})"
+    return label
+
+
+def _plot_test_effect(axis, es_key, hedge_effect, *, initial_stock_price=None):
     axis.set_axis_off()
     axis.set_title(f"Maturity loss per option on {hedge_effect['paths']:,} test paths")
     rows = (
@@ -274,11 +282,18 @@ def _plot_test_effect(axis, es_key, hedge_effect):
     for label, key in rows:
         es = hedge_effect[f"es_{key}"]
         loss = hedge_effect.get(f"loss_{key}", es)
-        cells.append([label, f"{loss:.6f}", f"{es:.6f}", f"{loss - full_loss:+.6f}"])
+        change = loss - full_loss
+        change_label = f"{change:+.6f}"
+        if initial_stock_price is not None:
+            change_label += f" ({100 * change / initial_stock_price:+.4f} pp)"
+        cells.append([
+            label, _test_loss_label(loss, initial_stock_price),
+            _test_loss_label(es, initial_stock_price), change_label,
+        ])
     table = axis.table(
         cellText=cells,
         colLabels=("Holdings used", OBJECTIVE_LOSS_KEY, es_key, "Objective change"),
-        colWidths=(0.40, 0.20, 0.18, 0.22),
+        colWidths=(0.32, 0.22, 0.22, 0.24),
         bbox=(0.07, 0.02, 0.86, 0.9),
     )
     table.auto_set_font_size(False)
@@ -293,7 +308,7 @@ def _plot_test_effect(axis, es_key, hedge_effect):
 
 def save_test_holdings(
     run_dir, holdings, epoch, es_key, test_es, *,
-    objective_loss=None, hedge_effect=None, swap_notional=1.0,
+    objective_loss=None, hedge_effect=None, swap_notional=1.0, initial_stock_price=None,
 ):
     """Plot the best checkpoint's holdings across sampled test paths by step."""
     run_dir = Path(run_dir)
@@ -306,11 +321,13 @@ def save_test_holdings(
     grid = figure.add_gridspec(rows_in_figure, 2,
                                height_ratios=(1.4, 1) if rows_in_figure == 2 else None)
     title = (
-        f"Best epoch {epoch} | {len(holdings):,} test paths sampled"
-        f" | Full test {es_key} {test_es:.4f}"
+        f"Best epoch {epoch} | {len(holdings):,} test paths sampled\n"
+        f"Full test {es_key} {_test_loss_label(test_es, initial_stock_price, decimals=4)}"
     )
     if objective_loss is not None:
-        title += f" | {OBJECTIVE_LOSS_KEY} {objective_loss:.4f}"
+        title += f" | {OBJECTIVE_LOSS_KEY} {_test_loss_label(objective_loss, initial_stock_price, decimals=4)}"
+    if initial_stock_price is not None:
+        title += f" | % of S0 ({initial_stock_price:g})"
     figure.suptitle(title)
     for column, asset in enumerate(ASSETS):
         axis = figure.add_subplot(grid[0, column])
@@ -319,5 +336,8 @@ def save_test_holdings(
         _style_axis(axis, "Hedge step (zero-based)")
     if hedge_effect is not None:
         _write_csv(run_dir / "test_hedge_effect.csv", [{"checkpoint_epoch": epoch, **hedge_effect}])
-        _plot_test_effect(figure.add_subplot(grid[1, :]), es_key, hedge_effect)
+        _plot_test_effect(
+            figure.add_subplot(grid[1, :]), es_key, hedge_effect,
+            initial_stock_price=initial_stock_price,
+        )
     _save_figure(figure, run_dir / "test_holdings.png")

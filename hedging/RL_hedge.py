@@ -6,17 +6,20 @@ import torch
 from torch.utils.data import DataLoader, random_split
 from tqdm import tqdm
 
-from functions.data_loader import get_market_mode, load_market, market_premium
+from functions.data_loader import common_initial_stock_price, get_market_mode, load_market, market_premium
 from hedging.rl_core import OBJECTIVE_LOSS_KEY, Agent, HedgeEnv, build_dataset, evaluate, train
 from hedging.rl_core import ResBlock as ResBlock, rollout as rollout
 from utils.file_utils import load_yaml
 
 
-def format_scores(scores: dict[str, float], initial_stock_price: float) -> str:
-    return "\n".join(
-        f"{name:<12} {value:>10.6f} ({value / initial_stock_price:.4%})"
-        for name, value in scores.items()
-    )
+def format_scores(scores: dict[str, float], initial_stock_price: float | None) -> str:
+    rows = []
+    for name, value in scores.items():
+        row = f"{name:<12} {value:>10.6f}"
+        if initial_stock_price is not None:
+            row += f" ({value / initial_stock_price:.4%})"
+        rows.append(row)
+    return "\n".join(rows)
 
 
 def _build_loaders(full_train_dataset, test_dataset, config, seed):
@@ -308,10 +311,13 @@ def _test_saved_policy(
         objective_loss=scores[OBJECTIVE_LOSS_KEY],
         hedge_effect={**test_hedge_effect, "paths": len(test_loader.dataset)},
         swap_notional=checkpoint.get("swap_notional", 1.0),
+        initial_stock_price=initial_stock_price,
     )
 
     print(f"\nTest results (include premium) | {len(test_loader.dataset):,} paths")
     print(f"Premium per option: {premium:.6f}")
+    if initial_stock_price is not None:
+        print(f"Percentages use the initial stock price (S0 = {initial_stock_price:g}).")
     print(format_scores(scores, initial_stock_price))
 
 
@@ -336,21 +342,27 @@ def main() -> None:
 
     train_data = load_market(train_path)
     premium = market_premium(train_data, train_path)
-    initial_stock_price = train_data["stock"][0, 0].item()
+    initial_stock_price = common_initial_stock_price(train_data["stock"])
     market_mode = get_market_mode(train_data, train_path)
     train_dataset = build_dataset(train_data, swap_notional=swap_notation_price)
     del train_data
-    test_dataset = build_dataset(load_market(test_path, split="test"), swap_notional=swap_notation_price)
+    test_data = load_market(test_path, split="test")
+    test_initial_stock_price = common_initial_stock_price(test_data["stock"])
+    test_dataset = build_dataset(test_data, swap_notional=swap_notation_price)
+    del test_data
 
     seed = config.get("seed", 1997)
     train_loader, valid_loader, test_loader = _build_loaders(train_dataset, test_dataset, config, seed)
 
     env = HedgeEnv(stock_cost_rate=stock_cost_rate, swap_cost_rate=swap_cost_rate)
+    head_dim = config.get("head_dim")
     policy = Agent(
         input_dim=config["input_dim"],
         hidden_dim=config["hidden_dim"],
         block_num = config["block_num"],
         drop_rate=config["drop_rate"],
+        stock_head_dim=config.get("stock_head_dim", head_dim),
+        swap_head_dim=config.get("swap_head_dim", head_dim),
     )
     policy.to(device)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=config["lr"])
@@ -364,7 +376,7 @@ def main() -> None:
     _test_saved_policy(
         env, policy, test_loader, device,
         best_path=best_path, run_dir=run_dir, premium=premium,
-        es_level=config["ES_level"], initial_stock_price=initial_stock_price,
+        es_level=config["ES_level"], initial_stock_price=test_initial_stock_price,
     )
 
 

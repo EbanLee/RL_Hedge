@@ -17,6 +17,13 @@ def get_market_mode(market, data_path):
     return folder if folder in MARKET_MODES else "unknown"
 
 
+def common_initial_stock_price(stock: torch.Tensor) -> float | None:
+    """Read S0 from validated stock paths that share the same initial price."""
+    initial_prices = stock[:, 0]
+    first_price = initial_prices[0]
+    return first_price.item() if (initial_prices == first_price).all() else None
+
+
 def _load_market_split(data_path, split, *, mmap=False):
     data_path = Path(data_path)
     if split not in ("train", "test"):

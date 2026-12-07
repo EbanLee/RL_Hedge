@@ -11,6 +11,14 @@ from functions.pnl import expected_shortfall
 
 
 OBJECTIVE_LOSS_KEY = "Objective loss"
+INITIAL_PRICE_RATIO = "initial_price_ratio"
+INITIAL_SQRT_PRICE_RATIO = "initial_sqrt_price_ratio"
+PATHWISE_SWAP_SCALES = (INITIAL_PRICE_RATIO, INITIAL_SQRT_PRICE_RATIO)
+
+
+def swap_report_multiplier(swap_notional: float | str) -> float:
+    """Pathwise-mode holdings are already in notional-1 units."""
+    return 1.0 if swap_notional in PATHWISE_SWAP_SCALES else float(swap_notional)
 
 
 def _objective_loss(es, mean_loss, mean_loss_weight):
@@ -28,10 +36,11 @@ class HedgeEnv:
         self.stock_cost_rate = stock_cost_rate
         self.swap_cost_rate = swap_cost_rate
 
-    def reset(self, features, prices, payoff):
+    def reset(self, features, prices, payoff, swap_unit_scale=None):
         self.features = features
         self.prices = prices
         self.payoff = payoff
+        self.swap_unit_scale = swap_unit_scale
         self.cost_per_unit = prices.abs() * prices.new_tensor(
             (self.stock_cost_rate, self.swap_cost_rate)
         )
@@ -40,14 +49,20 @@ class HedgeEnv:
         self.holdings = torch.zeros_like(prices[:, 0])
         return features[:, 0], self.holdings
 
+    def executed_holdings(self, actions):
+        """Convert a batch of policy outputs to the units of self.prices."""
+        if self.swap_unit_scale is None:
+            return actions
+        return torch.stack((actions[:, 0], actions[:, 1] * self.swap_unit_scale), dim=-1)
+
     def step(self, action):
         self.t += 1
         if self.t >= self.prices.shape[1]:
             raise RuntimeError("Episode has finished. Call reset().")
 
         price_change = self.prices[:, self.t] - self.prices[:, self.t - 1]
-        hedge_gain = (action * price_change).sum(dim=-1)
-        holding_change = action - self.holdings
+        hedge_gain = (self.executed_holdings(action) * price_change).sum(dim=-1)
+        holding_change = self.executed_holdings(action - self.holdings)
         cost = (holding_change.abs() * self.cost_per_unit[:, self.t - 1]).sum(dim=-1)
 
         self.holdings = action
@@ -90,7 +105,7 @@ class FFNNBlock(nn.Module):
     """
     def __init__(self, hidden_dim, head_dim=None):
         super().__init__()
-        head_dim = head_dim if head_dim is not None else hidden_dim*2
+        head_dim = head_dim if head_dim is not None else hidden_dim*4
 
         self.LN = nn.LayerNorm(hidden_dim)
         self.linear1 = nn.Linear(hidden_dim, head_dim)
@@ -105,7 +120,10 @@ class FFNNBlock(nn.Module):
 
 
 class Agent(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int = 32, block_num=2, drop_rate=0.1):
+    def __init__(
+        self, input_dim: int, hidden_dim: int = 32, block_num=2, drop_rate=0.1,
+        *, stock_head_dim: int | None = None, swap_head_dim: int | None = None,
+    ):
         super().__init__()
 
         self.linear1 = nn.Linear(input_dim, hidden_dim)
@@ -120,8 +138,16 @@ class Agent(nn.Module):
         # self.total_haed = nn.Sequential(nn.Linear(hidden_dim, 2), self.soft_plus)
 
         # 2가지 헤지 수량 신경망 분리
-        self.stock_head = nn.Sequential(FFNNBlock(hidden_dim), nn.Linear(hidden_dim, 1), self.soft_plus)
-        self.swap_head = nn.Sequential(FFNNBlock(hidden_dim), nn.Linear(hidden_dim, 1), self.soft_plus)
+        self.stock_head = nn.Sequential(
+            FFNNBlock(hidden_dim, head_dim=stock_head_dim),
+            nn.Linear(hidden_dim, 1),
+            self.soft_plus,
+        )
+        self.swap_head = nn.Sequential(
+            FFNNBlock(hidden_dim, head_dim=swap_head_dim),
+            nn.Linear(hidden_dim, 1),
+            self.soft_plus,
+        )
 
         self.mlp_block = nn.Sequential(
                     self.linear1,
@@ -147,21 +173,35 @@ class Agent(nn.Module):
         return total_output  # [B, 2]
 
 
-def build_dataset(market: dict, swap_notional: float = 1) -> TensorDataset:
+def build_dataset(market: dict, swap_notional: float | str = 1) -> TensorDataset:
     """
     market data를 받아서 한 경로에 대한
     (행사가 대비 현재가격 비율, 표준편차, swap가격, 잔여기간)과
     가격, 만기 지급액 반환
 
     returns:
-        TensorDataset[Tensor, Tensor, Tensor]:
+        TensorDataset:
             - features: (t+1, 4) 행렬 (가격/행사가, std, swap_price, 남은 기간)
             - prices: (t+1, 2) 행렬 (주식 가격, swap 가격)
             - payoff: (1,1) 텐서  (경로의 만기 지급액)
+            - swap_unit_scale: 경로별 배율 모드에서만 반환하는 초기 배율
     """
 
     stock = market["stock"].float()
-    swap = market["variance_swap"].float() * swap_notional
+    swap = market["variance_swap"].float()
+    swap_unit_scale = None
+    if swap_notional in PATHWISE_SWAP_SCALES:
+        initial_swap = swap[:, 0]
+        denominator = (
+            initial_swap.sqrt() if swap_notional == INITIAL_SQRT_PRICE_RATIO else initial_swap
+        )
+        swap_unit_scale = stock[:, 0] / denominator
+        valid_scale = (initial_swap > 0) & initial_swap.isfinite()
+        valid_scale = valid_scale & (swap_unit_scale > 0) & swap_unit_scale.isfinite()
+        if not valid_scale.all():
+            raise ValueError(f"{swap_notional} requires positive finite initial prices and ratios.")
+    else:
+        swap = swap * swap_notional
     strike = market["metadata"]["config"]["market"]["K"]
 
     spot = stock[:, :-1]
@@ -173,7 +213,10 @@ def build_dataset(market: dict, swap_notional: float = 1) -> TensorDataset:
         ((spot / strike), root_v, swap[:, :-1], remaining_years), dim=-1
     )
     prices = torch.stack((stock, swap), dim=-1)
-    return TensorDataset(features, prices, market["payoff"].float())
+    tensors = (features, prices, market["payoff"].float())
+    if swap_unit_scale is not None:
+        return TensorDataset(*tensors, swap_unit_scale)
+    return TensorDataset(*tensors)
 
 
 def rollout(env, policy, batch):
@@ -284,7 +327,8 @@ def evaluate(
 
     def record_action(*observation):
         action = policy(*observation)
-        recorded_actions.append(action if hedge_effect is not None else action[:paths_to_record])
+        executed = env.executed_holdings(action)
+        recorded_actions.append(executed if hedge_effect is not None else executed[:paths_to_record])
         return action
 
     with torch.no_grad():
