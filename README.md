@@ -7,7 +7,7 @@ Heston 모형으로 생성한 시장에서 유럽형 콜옵션 매도 포지션�
 Git과 Python 3.12가 필요합니다. Windows는 x86-64, macOS는 Apple Silicon과 macOS 14 이상을 기준으로 합니다.
 
 ```bash
-git clone --branch develop https://github.com/EbanLee/RL_Hedge.git
+git clone --branch main https://github.com/EbanLee/RL_Hedge.git
 cd RL_Hedge
 ```
 
