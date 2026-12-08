@@ -1,0 +1,2 @@
+checkpoint_epoch,es_with_both,es_without_stock,es_without_swap,es_without_both,stock_es_reduction,swap_es_reduction,combined_es_reduction,loss_with_both,loss_without_stock,loss_without_swap,loss_without_both,stock_loss_reduction,swap_loss_reduction,paths
+11,2.8448495864868164,18.970699310302734,4.783741474151611,19.7412166595459,16.125849723815918,1.938891887664795,16.896367073059082,2.024904489517212,13.283926010131836,3.3803534507751465,13.821512222290039,11.259021520614624,1.3554489612579346,1000000
