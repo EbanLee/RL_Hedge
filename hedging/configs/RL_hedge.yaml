@@ -16,7 +16,7 @@ lr_scheduler:   # null이면 스케쥴러 안씀
   start_factor: 0.3
   min_lr: 1.0e-6
 
-eval_batch_size: 5000
+eval_batch_size: 10000
 
 seed: 1997
 early_stop_patience: 6

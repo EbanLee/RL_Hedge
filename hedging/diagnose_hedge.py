@@ -605,8 +605,8 @@ def main():
     parser.add_argument(
         "--paths",
         type=int,
-        default=3000,
-        help="Number of test paths to sample (default: 3000)",
+        default=50000,
+        help="Number of test paths to sample (default: 50000)",
     )
     parser.add_argument(
         "--step",
@@ -713,7 +713,7 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
     initial_stock_price = common_initial_stock_price(market["stock"])
-    market = sample_market(market, args.paths, seed=42)
+    market = sample_market(market, args.paths, seed=1997)
     test_mode = get_market_mode(market, test_path)
     n_paths, n_prices = market["stock"].shape
     n_steps = n_prices - 1
