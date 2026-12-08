@@ -605,8 +605,8 @@ def main():
     parser.add_argument(
         "--paths",
         type=int,
-        default=50000,
-        help="Number of test paths to sample (default: 50000)",
+        default=10000,
+        help="Number of test paths to sample (default: 10000)",
     )
     parser.add_argument(
         "--step",
