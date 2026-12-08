@@ -64,10 +64,10 @@ data/heston/MODE/
 
 ### 2. RL 헤지 정책 학습
 
-[RL_hedge.yaml](hedging/configs/RL_hedge.yaml)의 `data_dir`에 생성 모드 폴더를 지정하고, `data_id`에 생성 명령이 출력한 `RUN_ID`를 넣습니다. `fixed`로 생성했다면 아래 두 항목을 적용합니다.
+[RL_hedge.yaml](hedging/configs/RL_hedge.yaml)의 `data_dir`에 생성 모드 폴더를 지정하고, `data_id`에 생성 명령이 출력한 `RUN_ID`를 넣습니다. `random`으로 생성했다면 아래 두 항목을 적용합니다.
 
 ```yaml
-data_dir: data/heston/fixed
+data_dir: data/heston/random
 data_id: "생성한_RUN_ID"
 ```
 
@@ -104,7 +104,7 @@ python -m hedging.RL_hedge
 
 ```bash
 python -m hedging.evaluate_hedge
-python -m hedging.evaluate_hedge --checkpoint "fixed/모델_런_폴더"
+python -m hedging.evaluate_hedge --checkpoint "random/모델_런_폴더"
 ```
 
 | 설정 또는 옵션 | 동작 |
@@ -123,10 +123,10 @@ python -m hedging.evaluate_hedge --checkpoint "fixed/모델_런_폴더"
 ### 4. 체크포인트 진단
 
 ```bash
-python -m hedging.diagnose_hedge --checkpoint "fixed/모델_런_폴더" --paths 1000
+python -m hedging.diagnose_hedge --checkpoint "random/모델_런_폴더" --paths 3000
 ```
 
-체크포인트에 기록한 시장의 테스트 파일을 사용합니다. 다른 테스트 파일을 지정하려면 `--test-market`을 사용합니다. `--paths`의 기본값은 3,000이며, `--step`은 보유량을 비교할 헤지 시점으로 0부터 셉니다. `--cost-rates 0.0005 0.001`처럼 비용률을 지정하면 주식과 스왑에 같은 요율을 적용해 비교합니다.
+체크포인트에 기록한 시장의 테스트 파일을 사용합니다. 다른 테스트 파일을 지정하려면 `--test-market`을 사용합니다. `--paths`의 기본값은 10,000이며, `--step`은 보유량을 비교할 헤지 시점으로 0부터 셉니다. `--cost-rates 0.0005 0.001`처럼 비용률을 지정하면 주식과 스왑에 같은 요율을 적용해 비교합니다.
 
 진단 결과는 `diagnose_graph/MODE/모델_런_폴더/market_RUN_ID/`에 저장합니다. 보유량 그래프(`*_hedge_quantities_step_*.png`)는 경로별 수량의 10·50·90백분위수와 선택한 시점의 시장 상태별 수량을 보여줍니다. 성과 그래프(`*_hedge_performance.png`)는 비용 차감 전후 손실 ES, 평균 손실, 자산별 거래비용을 보여줍니다.
 
