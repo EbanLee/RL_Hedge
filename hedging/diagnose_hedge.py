@@ -122,7 +122,7 @@ def _restore_policy(weights, device, *, strike):
 
 
 @torch.inference_mode()
-def predict_holdings(market, checkpoint, device, swap_notional):
+def predict_holdings(market, checkpoint, device, swap_notional, band=None):
     policy = _restore_policy(
         checkpoint["policy_state_dict"],
         device,
@@ -136,6 +136,19 @@ def predict_holdings(market, checkpoint, device, swap_notional):
 
     def record_action(features, previous_holdings):
         action = policy(features, previous_holdings)
+
+        if band is not None:
+            scale = env.swap_unit_scale
+            if scale is None:
+                scale = abs(swap_report_multiplier(swap_notional)) or float("inf")
+
+            widths = torch.empty_like(action)
+            widths[:, 0] = band[0]
+            widths[:, 1] = band[1] / scale
+            action = previous_holdings.clamp(
+                min=action - widths, max=action + widths
+            )
+
         holdings.append(env.executed_holdings(action))
         return action
 
@@ -775,6 +788,16 @@ def main():
         args.band_width,
         args.swap_band_width,
     )
+
+    banded = predict_holdings(
+        market, checkpoint, device, swap_notional,
+        band=(args.band_width, args.swap_band_width),
+    ).cpu()
+    strategies["RL stock + RL swap (bands)"] = (
+        banded[..., 0],
+        banded[..., 1] * swap_report_multiplier(swap_notional),
+    )
+
     performance = evaluate_performance(
         market, strategies, premium, fee_scenarios, es_level=es_level
     )

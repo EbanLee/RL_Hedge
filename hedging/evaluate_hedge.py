@@ -129,7 +129,7 @@ def _restore_rl_policy(weights, device):
 
 
 @torch.inference_mode()
-def load_rl_positions(market, run_folder):
+def load_rl_positions(market, run_folder, band=None, rule="edge"):
     from hedging.rl_core import (
         PATHWISE_SWAP_SCALES,
         HedgeEnv,
@@ -160,6 +160,23 @@ def load_rl_positions(market, run_folder):
 
     def record_action(features, previous_holdings):
         action = policy(features, previous_holdings)
+
+        if band is not None:
+            scale = env.swap_unit_scale
+            if scale is None:
+                scale = abs(swap_report_multiplier(swap_notional)) or math.inf
+
+            widths = torch.empty_like(action)
+            widths[:, 0] = band[0]
+            widths[:, 1] = band[1] / scale
+
+            edge = previous_holdings.clamp(min=action - widths, max=action + widths)
+            action = (
+                torch.where(edge != previous_holdings, action, previous_holdings)
+                if rule == "reset"
+                else edge
+            )
+
         holdings.append(env.executed_holdings(action))
         return action
 
@@ -176,8 +193,12 @@ def print_combined_comparison(
     market, train, premium, args, heston, *, rl_positions=None
 ):
     stocks = list(stock_candidates(market, args, heston))
-    if rl_positions is not None:
-        stocks.append(("RL", "RL stock", rl_positions[0]))
+    rl_swaps = {}
+    for suffix, (stock, swap) in (rl_positions or {}).items():
+        stock_name = f"RL stock{suffix}"
+        stocks.append(("RL", stock_name, stock))
+        rl_swaps[stock_name] = (f"RL swap{suffix}", swap)
+
     model_swaps = []
     if heston is not None:
         model_swaps = [
@@ -229,7 +250,7 @@ def print_combined_comparison(
             stock_cost = stock_pnl["transaction_cost"]
 
             if policy == "RL":
-                swaps = [("RL swap", rl_positions[1])]
+                swaps = [rl_swaps[name]]
             else:
                 base_name = "No Hedge" if policy == "No stock" else name
                 amounts = (
@@ -428,7 +449,14 @@ def main() -> None:
     rl_positions = None
     if args.checkpoint is not None:
         try:
-            rl_positions = load_rl_positions(market, args.checkpoint)
+            rl_positions = {"": load_rl_positions(market, args.checkpoint)}
+            band = (0.05, 20.0)
+            rules = ("edge", "reset") if args.band_rule == "both" else (args.band_rule,)
+
+            for rule in rules:
+                rl_positions[f" {rule}"] = load_rl_positions(
+                    market, args.checkpoint, band=band, rule=rule
+                )
         except (OSError, ValueError) as error:
             raise SystemExit(str(error)) from error
         print(f"RL model {args.checkpoint}")
